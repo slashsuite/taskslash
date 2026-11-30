@@ -6,6 +6,10 @@ use super::*;
 fn run(wall: i64, cpu_s: f64, peak: f64, mem: i64, written: i64, some: Option<f64>) -> RunCost {
     RunCost {
         wall_ms: wall,
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "test fixtures are a few seconds"
+        )]
         cpu_usec: Some((cpu_s * 1e6) as i64),
         peak_cpu_5s: Some(peak),
         peak_mem_bytes: Some(mem * MIB),

@@ -628,8 +628,9 @@ fn render_help(frame: &mut Frame, area: Rect) {
         .iter()
         .map(|(key, what)| Line::from(format!("{key:<16} {what}")))
         .collect();
-    let width = lines.iter().map(Line::width).max().unwrap_or(0) as u16 + 4;
-    let height = lines.len() as u16 + 2;
+    let fit = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
+    let width = fit(lines.iter().map(Line::width).max().unwrap_or(0)).saturating_add(4);
+    let height = fit(lines.len()).saturating_add(2);
     let [area] = Layout::horizontal([Constraint::Length(width)])
         .flex(ratatui::layout::Flex::Center)
         .areas(area);

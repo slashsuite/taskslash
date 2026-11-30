@@ -18,12 +18,12 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 /// How long a job waits before it moves up one class, and again for each further step.
-const RAISE_EVERY: Duration = Duration::from_secs(15 * 60);
+const RAISE_EVERY: Duration = Duration::from_mins(15);
 /// How long a job waits before it stops later jobs from passing it.
-pub(crate) const GUARD_AFTER: Duration = Duration::from_secs(5 * 60);
+pub(crate) const GUARD_AFTER: Duration = Duration::from_mins(5);
 /// How long a job waits on load TaskSlash does not manage (a CPU or I/O pressure gate, or a
 /// resource budget nothing managed holds) before it starts anyway, when no managed job runs.
-pub(crate) const WAIT_CAP: Duration = Duration::from_secs(3 * 60);
+pub(crate) const WAIT_CAP: Duration = Duration::from_mins(3);
 
 /// A job's priority class, highest first.
 #[derive(

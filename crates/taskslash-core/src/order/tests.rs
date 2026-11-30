@@ -24,7 +24,7 @@ impl Clock {
 
     /// The `submitted_at` of a job that has waited `secs` at `now`.
     fn waited(&self, secs: u64) -> Instant {
-        self.now() - Duration::from_secs(secs)
+        self.now().checked_sub(Duration::from_secs(secs)).unwrap()
     }
 }
 

@@ -194,10 +194,10 @@ fn events_shows_a_job_queued_started_and_finished_and_exits_0_when_the_daemon_go
         queued.pointer("/event/argv"),
         Some(&serde_json::json!(["true"]))
     );
-    assert!(!text(queued, "/event/cwd").is_empty());
-    assert!(!text(queued, "/event/submitter").is_empty());
-    assert!(!text(started, "/event/unit").is_empty());
-    assert!(!text(started, "/event/launch").is_empty());
+    assert_ne!(text(queued, "/event/cwd"), "");
+    assert_ne!(text(queued, "/event/submitter"), "");
+    assert_ne!(text(started, "/event/unit"), "");
+    assert_ne!(text(started, "/event/launch"), "");
     assert_eq!(text(started, "/event/log"), text(finished, "/event/log"));
     assert_eq!(text(finished, "/event/key"), "ev");
     assert_eq!(int(finished, "/event/exit_code"), 0);
@@ -292,5 +292,5 @@ fn events_exits_1_when_no_daemon_answers() {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("no daemon at"), "{stderr}");
-    assert!(out.stdout.is_empty());
+    assert_eq!(out.stdout, [] as [u8; 0]);
 }

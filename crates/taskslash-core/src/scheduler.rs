@@ -126,7 +126,7 @@ impl Scheduler {
             .running
             .values()
             .map(|r| Active {
-                held: self.held_by(r),
+                held: Self::held_by(r),
                 submitter: r.job.submitter.clone(),
             })
             .collect();
@@ -216,7 +216,7 @@ impl Scheduler {
     }
 
     /// A running job as admission counts it.
-    fn held_by(&self, r: &Running) -> admission::Running {
+    fn held_by(r: &Running) -> admission::Running {
         admission::Running {
             job: r.job.id,
             key: r.job.key.clone(),

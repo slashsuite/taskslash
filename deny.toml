@@ -1,0 +1,29 @@
+# cargo-deny: the Rust dependency gate (`cargo deny check`). The daemon runs other people's
+# commands, so a dependency with a known advisory, a licence we cannot ship under, or a source
+# outside crates.io fails CI.
+
+[graph]
+all-features = true
+
+[advisories]
+# Every advisory in the RustSec database fails, unmaintained and unsound included. An ignore names
+# the advisory id and says why.
+unmaintained = "all"
+ignore = []
+
+[licenses]
+# Permissive licences only: TaskSlash is MIT.
+allow = ["MIT", "Apache-2.0", "Unicode-3.0", "Zlib"]
+confidence-threshold = 0.9
+# Our own crates are `publish = false`; their licence is the repo's.
+private = { ignore = true }
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

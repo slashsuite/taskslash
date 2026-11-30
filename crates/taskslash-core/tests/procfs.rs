@@ -19,7 +19,7 @@ fn the_allowed_cpu_list_0_3_6_9_is_8_threads() {
     assert_eq!(cpus, [0, 1, 2, 3, 6, 7, 8, 9]);
     assert_eq!(procfs::cpu_list("0-11").len(), 12);
     assert_eq!(procfs::cpu_list("5\n"), [5]);
-    assert!(procfs::allowed_cpus("Name: x\n").is_empty());
+    assert_eq!(procfs::allowed_cpus("Name: x\n"), [] as [usize; 0]);
 }
 
 #[test]
@@ -122,6 +122,6 @@ fn rfc3339_formats_utc_with_milliseconds() {
     assert_eq!(procfs::rfc3339(at), "2026-11-16T02:17:44.464Z");
     assert_eq!(procfs::rfc3339(UNIX_EPOCH), "1970-01-01T00:00:00.000Z");
     // A leap day.
-    let leap = UNIX_EPOCH + Duration::from_secs(1_709_208_000);
+    let leap = UNIX_EPOCH + Duration::from_hours(474_780);
     assert_eq!(procfs::rfc3339(leap), "2024-02-29T12:00:00.000Z");
 }

@@ -550,6 +550,7 @@ The same command also upgrades: rerun it after pulling a new `main`, and a job r
 | `packages/engine` | the engine, a TypeScript library |
 | `crates/taskslash-core` | the engine, a Rust library |
 | `crates/taskslash` | the `taskslash` command (the Rust binary) |
+| `crates/taskslash-floor` | a bare pass-through and a start benchmark, the floor TaskSlash's own overhead is read against |
 | `scripts` | the repo checks, and `record-machine.ts`, which records a proof run |
 
 ## Develop

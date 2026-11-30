@@ -42,6 +42,11 @@ use taskslash_core::procfs::{epoch_secs, local_time};
 use taskslash_core::protocol::{DaemonInfo, KeySummary, Run, Status, WaitingStatus, Was, worktree};
 
 /// How long, read at a glance: `45s`, `1m05s` past a minute, `2h03m` past an hour.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped to 0 first; past u64::MAX seconds saturates, which a display can take"
+)]
 pub fn duration(seconds: f64) -> String {
     let s = seconds.max(0.0).round() as u64;
     match s {
@@ -316,7 +321,12 @@ mod tests {
 
     /// 2026-11-17T00:00:00Z.
     fn midnight() -> SystemTime {
-        UNIX_EPOCH + Duration::from_secs(epoch_secs("2026-11-17T00:00:00.000Z").unwrap() as u64)
+        UNIX_EPOCH
+            + Duration::from_secs(
+                epoch_secs("2026-11-17T00:00:00.000Z")
+                    .unwrap()
+                    .unsigned_abs(),
+            )
     }
 
     fn run() -> Run {

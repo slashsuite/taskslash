@@ -227,6 +227,7 @@ fn statvfs(path: &Path) -> Option<Mount> {
     // SAFETY: an all zero `statvfs` is a valid value of the plain C struct, `c_path` is a valid
     // NUL terminated string, and `buf` outlives the call.
     let mut buf: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: as above.
     if unsafe { libc::statvfs(c_path.as_ptr(), &raw mut buf) } != 0 {
         return None;
     }

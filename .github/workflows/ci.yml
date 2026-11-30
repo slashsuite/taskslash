@@ -71,3 +71,16 @@ jobs:
         env: *moon-remote-token
       - run: bun run build
         env: *moon-remote-token
+
+  # The Rust dependency gate: advisories, licences, bans and sources, as deny.toml sets them. Its
+  # own job, so a new RustSec advisory shows as this check failing, not as the build.
+  deny:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check

@@ -15,7 +15,7 @@ const CANNOT_START: u8 = 127;
 /// Copies `from` to `to` until `from` ends or `to` is gone. A destination that is gone stops the
 /// copy and drops the pipe, so the command gets SIGPIPE as it would writing there itself.
 fn copy(mut from: impl Read, mut to: impl Write) {
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = vec![0u8; 64 * 1024];
     loop {
         match from.read(&mut buf) {
             Ok(0) => return,

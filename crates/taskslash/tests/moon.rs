@@ -86,9 +86,7 @@ fn moon_states(out: &Output) -> BTreeMap<String, &'static str> {
 }
 
 fn gen_lines(workspace: &Path) -> usize {
-    fs::read_to_string(workspace.join("a/gen.log"))
-        .map(|text| text.lines().count())
-        .unwrap_or(0)
+    fs::read_to_string(workspace.join("a/gen.log")).map_or(0, |text| text.lines().count())
 }
 
 #[test]
