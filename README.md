@@ -5,7 +5,7 @@ started at once (by you, or by coding agents in several worktrees) overload a de
 time out for reasons that have nothing to do with the code. TaskSlash puts a small daemon in front of
 them: each command asks it for a slot, and it keeps the queue and the record of what ran.
 
-Every feature, with where it lives in the source: [FEATURES.md](FEATURES.md).
+Every feature, with where it lives in the source: [FEATURES.md](FEATURES.md). The words it uses: [GLOSSARY.md](GLOSSARY.md).
 
 This version runs each job in its own systemd scope, measures it, and records what it cost, and the
 daemon samples the whole machine once a second. From those records it estimates what each key will
