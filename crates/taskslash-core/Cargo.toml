@@ -7,6 +7,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 libc = "0.2.191"
 rusqlite = { version = "0.43.0", features = ["bundled"] }

@@ -8,3 +8,31 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
+
+# The gate runs clippy with -D warnings, so every lint set to warn here fails it. pedantic is on as a
+# group; the allows below are style lints whose churn buys nothing in this codebase. The casts stay
+# on: a daemon that turns sizes, pids and durations into each other wants every narrowing named.
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# Unsafe blocks (libc, fork, signals) say why they are sound.
+undocumented_unsafe_blocks = "warn"
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+# Style, allowed.
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+doc_markdown = "allow"
+format_push_string = "allow"
+similar_names = "allow"
+too_many_lines = "allow"
+module_name_repetitions = "allow"
+items_after_statements = "allow"
+single_match_else = "allow"
+struct_field_names = "allow"
+# Load averages, rates and percentages: an f64 of a counter far below 2^52 loses nothing.
+cast_precision_loss = "allow"
+# A helper that maps an error (`.map_err(sql)`) takes it by value; asserting `.is_empty()` reads fine.
+needless_pass_by_value = "allow"
+assert_is_empty = "allow"

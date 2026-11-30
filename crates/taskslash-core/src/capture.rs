@@ -791,10 +791,8 @@ fn open_pty() -> io::Result<(OwnedFd, OwnedFd)> {
     let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
     for fd in [&master, &slave] {
         // SAFETY: sets a flag on an fd we own.
-        errno(
-            unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) },
-            (),
-        )?;
+        let set = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+        errno(set, ())?;
     }
     Ok((master, slave))
 }

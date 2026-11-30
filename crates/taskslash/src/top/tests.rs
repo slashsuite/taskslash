@@ -307,7 +307,7 @@ fn a_log_tail_reads_the_end_then_only_what_is_appended() {
     assert!(fresh);
     let text = String::from_utf8(bytes).unwrap();
     assert!(
-        text[..5].ends_with(" ") && text[..4].bytes().all(|b| b.is_ascii_digit()),
+        text[..5].ends_with(' ') && text[..4].bytes().all(|b| b.is_ascii_digit()),
         "{}",
         &text[..20]
     );
@@ -341,7 +341,7 @@ fn a_progress_line_without_a_newline_keeps_only_its_last_state() {
     app.log_append(b"\n");
     assert_eq!(app.log_lines(usize::MAX), ["done", "Building 19999/20000"]);
     // One endless line is capped.
-    app.log_append(&[b'x'; 100_000]);
+    app.log_append(&vec![b'x'; 100_000]);
     assert!(app.output.partial.len() <= 16 * 1024);
     assert_eq!(app.log_lines(2).len(), 2);
     assert_eq!(app.log_lines(1)[0].len(), 16 * 1024);

@@ -188,7 +188,7 @@ fn shaping_a_key_again_leaves_it_as_it_is() {
     }
 }
 
-fn finished<'a>(argv: &'a [String], launch: Launch, at: u64, cost: Cost) -> Finished<'a> {
+fn finished(argv: &[String], launch: Launch, at: u64, cost: Cost) -> Finished<'_> {
     Finished {
         key: "k",
         kind: Kind::Test,

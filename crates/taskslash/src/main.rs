@@ -139,6 +139,10 @@ enum Commands {
         /// The newest run (of a key, when given) that exited with a code other than 0, submitted
         /// from this worktree (the nearest directory above here with a `.git`).
         #[arg(long, value_name = "KEY", num_args = 0..=1, group = "pick")]
+        #[expect(
+            clippy::option_option,
+            reason = "clap: absent, bare --failed, or --failed KEY"
+        )]
         failed: Option<Option<String>>,
         /// With `--failed`: search the runs of the whole machine, not only this worktree's.
         #[arg(long)]

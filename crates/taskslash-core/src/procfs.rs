@@ -185,7 +185,8 @@ pub fn rfc3339(at: SystemTime) -> String {
     let secs = since.as_secs();
     let (days, rest) = (secs / 86_400, secs % 86_400);
     // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
-    let z = days as i64 + 719_468;
+    // u64 seconds / 86 400 is below 2^47, so the day count fits an i64.
+    let z = i64::try_from(days).unwrap_or(i64::MAX - 719_468) + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
@@ -234,7 +235,7 @@ pub fn local_time(at: &str) -> Option<(String, String)> {
     let tm = unsafe {
         tzset();
         let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&secs, &mut tm).is_null() {
+        if libc::localtime_r(&raw const secs, &raw mut tm).is_null() {
             return None;
         }
         tm

@@ -218,6 +218,10 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     /// A fixed "local" time, so the header does not depend on the machine's zone.
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "it stands in for local_time, which can fail"
+    )]
     fn fixed(_: &str) -> Option<(String, String)> {
         Some(("2026-11-17".to_owned(), "20:22".to_owned()))
     }
@@ -271,7 +275,11 @@ mod tests {
     fn the_daemons_times_parse_back_to_the_second() {
         for secs in [0, 951_782_400, 1_763_403_725, 4_102_444_800] {
             let at = UNIX_EPOCH + Duration::from_millis(secs * 1000 + 464);
-            assert_eq!(epoch_secs(&rfc3339(at)), Some(secs as i64), "{secs}");
+            assert_eq!(
+                epoch_secs(&rfc3339(at)),
+                Some(i64::try_from(secs).unwrap()),
+                "{secs}"
+            );
         }
         assert_eq!(epoch_secs("yesterday"), None);
         assert_eq!(epoch_secs("2026-13-01T00:00:00Z"), None);

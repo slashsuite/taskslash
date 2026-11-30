@@ -158,7 +158,10 @@ pub fn sweep(
 
 /// Whether `name` is a log `log_path` names: `taskslash-<...>.log`. Retention touches nothing else.
 fn is_log_name(name: &str) -> bool {
-    name.starts_with("taskslash-") && name.ends_with(".log")
+    name.starts_with("taskslash-")
+        && std::path::Path::new(name)
+            .extension()
+            .is_some_and(|e| e == "log")
 }
 
 #[cfg(test)]

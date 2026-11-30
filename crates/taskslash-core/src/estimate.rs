@@ -124,7 +124,8 @@ pub fn estimate(runs: &[RunCost], kind: Kind) -> Estimate {
     threads.sort_by(f64::total_cmp);
     let cpu_threads = match threads.len() {
         0 => kind.default_cpu_threads(),
-        n => round(threads[(0.75 * n as f64).ceil() as usize - 1], 2),
+        // The 75th percentile, by nearest rank: index ceil(3n/4) - 1, in whole numbers.
+        n => round(threads[(3 * n).div_ceil(4) - 1], 2),
     };
     let cpu_peak_5s = calm
         .iter()

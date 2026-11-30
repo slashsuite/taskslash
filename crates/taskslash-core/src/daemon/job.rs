@@ -317,7 +317,7 @@ impl Daemon {
             return;
         };
         let wall_ms = u64::try_from(running.clock.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let cost = sampler.map(Sampler::finish).unwrap_or_else(Cost::default);
+        let cost = sampler.map_or_else(Cost::default, Sampler::finish);
         match exit_code {
             Some(code) => eprintln!("job {id} exited {code}"),
             None => eprintln!("job {id} dropped"),
