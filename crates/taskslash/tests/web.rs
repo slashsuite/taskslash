@@ -474,6 +474,50 @@ fn idle_sockets_without_the_token_cannot_keep_a_browser_out() {
 }
 
 #[test]
+fn past_64_idle_sockets_the_oldest_is_closed_at_once() {
+    let mut dir = Dir::new();
+    let addr = dir.web();
+    // One more than the 64 that may wait without the token.
+    let mut idle: Vec<TcpStream> = (0..65)
+        .map(|_| TcpStream::connect(&addr).unwrap())
+        .collect();
+    let last = Instant::now();
+    let oldest = &mut idle[0];
+    oldest
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    assert_eq!(
+        oldest.read(&mut [0u8; 64]).unwrap(),
+        0,
+        "the oldest is closed"
+    );
+    assert!(
+        last.elapsed() < Duration::from_millis(1500),
+        "closed to make room, not by its head deadline: {:?}",
+        last.elapsed()
+    );
+}
+
+#[test]
+fn an_idle_socket_is_closed_after_about_3_s() {
+    let mut dir = Dir::new();
+    let addr = dir.web();
+    let mut idle = TcpStream::connect(&addr).unwrap();
+    let connected = Instant::now();
+    idle.set_read_timeout(Some(Duration::from_secs(6))).unwrap();
+    assert_eq!(
+        idle.read(&mut [0u8; 64]).unwrap(),
+        0,
+        "closed with no answer"
+    );
+    let after = connected.elapsed();
+    assert!(
+        after > Duration::from_secs(2) && after < Duration::from_secs(5),
+        "closed after {after:?}"
+    );
+}
+
+#[test]
 fn a_missing_listen_address_exits_2() {
     let dir = Dir::new();
     let out = dir.run(&["web"]);

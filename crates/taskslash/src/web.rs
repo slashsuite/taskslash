@@ -86,14 +86,18 @@ pub fn run(socket: &Path, listen: Option<String>) -> Result<i32, Error> {
         token,
         pending: Arc::default(),
         open: AtomicUsize::new(0),
+        spawn: spawn_thread,
     });
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
-        start(&server, stream, |job| {
-            thread::Builder::new().spawn(job).map(drop)
-        });
+        start(&server, stream, server.spawn);
     }
     Ok(0)
+}
+
+/// Runs `job` on a new thread; an `Err` when none can be made.
+fn spawn_thread(job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    thread::Builder::new().spawn(job).map(drop)
 }
 
 /// Serves `stream` on a thread from `spawn`, holding a pending place until its token checks. When
@@ -423,6 +427,8 @@ struct Server {
     token: String,
     pending: Arc<Pending>,
     open: AtomicUsize,
+    /// Starts a thread: [`spawn_thread`], or a failing one in a test.
+    spawn: fn(Box<dyn FnOnce() + Send>) -> io::Result<()>,
 }
 
 impl Server {
@@ -442,6 +448,17 @@ impl Server {
                 return refuse(&mut stream, &Answer::text(400, "bad request"));
             }
         };
+        self.after_head(&request, stream, waiting)
+    }
+
+    /// Serves `request`, whose head was read from `stream`: the token, the pending place and a
+    /// served place, then the answer.
+    fn after_head(
+        &self,
+        request: &Request,
+        mut stream: TcpStream,
+        waiting: Waiting,
+    ) -> io::Result<()> {
         let from_query = request.param("token");
         let allowed = [from_query, request.cookie_token.as_deref()]
             .into_iter()
@@ -467,7 +484,7 @@ impl Server {
             self.events(stream);
             return Ok(());
         }
-        let mut answer = self.answer(&request);
+        let mut answer = self.answer(request);
         if request.path == "/" && from_query.is_some() {
             answer = answer.header(
                 "Set-Cookie",
@@ -566,7 +583,7 @@ impl Server {
         emit(&out, &gone, format!("{head}\r\nretry: 1000\n\n").as_bytes());
         let beat = {
             let (out, gone, daemon) = (Arc::clone(&out), Arc::clone(&gone), Arc::clone(&daemon));
-            thread::Builder::new().spawn(move || {
+            (self.spawn)(Box::new(move || {
                 let mut beat = Instant::now();
                 while !gone.load(Ordering::SeqCst) {
                     thread::sleep(Duration::from_millis(200));
@@ -582,7 +599,7 @@ impl Server {
                 {
                     let _ = d.shutdown(Shutdown::Both);
                 }
-            })
+            }))
         };
         // No thread for the heartbeat: end the stream now; the page reconnects on its own.
         if beat.is_err() {
@@ -692,13 +709,43 @@ fn read_log(path: &Path, from: Option<u64>) -> io::Result<Chunk> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Bad, LOG_TAIL, Server, parse_head, read_head, read_log, same, start};
+    use super::{
+        Bad, CONNECTIONS_MAX, LOG_TAIL, Pending, Server, parse_head, read_head, read_log, same,
+        spawn_thread, start,
+    };
     use std::fs;
-    use std::io::{self, BufReader, Read};
-    use std::net::{TcpListener, TcpStream};
+    use std::io::{self, BufReader, Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
     use std::sync::Arc;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
     use std::time::Duration;
+
+    const TOKEN: &str = "tttttttttttttttt";
+
+    /// A server with the test token, no daemon behind it, and `spawn` to start threads.
+    fn server(spawn: fn(Box<dyn FnOnce() + Send>) -> io::Result<()>) -> Arc<Server> {
+        Arc::new(Server {
+            socket: "/nonexistent".into(),
+            token: TOKEN.to_owned(),
+            pending: Arc::default(),
+            open: AtomicUsize::new(0),
+            spawn,
+        })
+    }
+
+    fn no_thread(_job: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+        Err(io::Error::other("no thread"))
+    }
+
+    /// Everything the peer of `client` sends until it closes.
+    fn all(client: &mut TcpStream) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        client
+            .read_to_end(&mut bytes)
+            .expect("the peer closes within 5 s");
+        bytes
+    }
 
     /// A connected pair: the client end and the server end.
     fn pair(listener: &TcpListener) -> (TcpStream, TcpStream) {
@@ -717,12 +764,7 @@ mod tests {
 
     #[test]
     fn a_failed_spawn_closes_the_connection_and_gives_its_place_back() {
-        let server = Arc::new(Server {
-            socket: "/nonexistent".into(),
-            token: "t".repeat(16),
-            pending: Arc::default(),
-            open: AtomicUsize::new(0),
-        });
+        let server = server(spawn_thread);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let (mut client, stream) = pair(&listener);
         let mut ran = false;
@@ -733,6 +775,62 @@ mod tests {
         assert!(ran);
         assert_eq!(server.pending.len(), 0);
         assert!(closed(&mut client), "the peer reads end of file");
+    }
+
+    #[test]
+    fn a_connection_closed_to_make_room_while_its_head_was_read_gets_no_answer() {
+        let server = server(spawn_thread);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (mut client, stream) = pair(&listener);
+        let waiting = Pending::admit(&server.pending, &stream).unwrap();
+        // 64 newer connections push it out; written out, so a raised cap fails here too.
+        let newer: Vec<_> = (0..64)
+            .map(|_| {
+                let (client, stream) = pair(&listener);
+                (client, Pending::admit(&server.pending, &stream).unwrap())
+            })
+            .collect();
+        assert_eq!(server.pending.len(), 64);
+        // Its head, read before it was pushed out, is whole and carries the token.
+        let request = parse_head(&format!("GET /?token={TOKEN} HTTP/1.1\r\n\r\n")).unwrap();
+        server.after_head(&request, stream, waiting).unwrap();
+        assert!(all(&mut client).is_empty(), "no answer, not even a head");
+        drop(newer);
+    }
+
+    #[test]
+    fn the_token_is_checked_before_a_served_place_is_taken() {
+        let server = server(spawn_thread);
+        server.open.store(CONNECTIONS_MAX, Ordering::SeqCst);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (mut client, stream) = pair(&listener);
+        let waiting = Pending::admit(&server.pending, &stream).unwrap();
+        client.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        server.serve(stream, waiting).unwrap();
+        let answer = String::from_utf8(all(&mut client)).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 401 "), "{answer:?}");
+    }
+
+    #[test]
+    fn no_thread_for_the_heartbeat_ends_the_event_stream() {
+        let server = server(no_thread);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (mut client, stream) = pair(&listener);
+        let (done, ended) = mpsc::channel();
+        let serving = Arc::clone(&server);
+        std::thread::spawn(move || {
+            serving.events(stream);
+            let _ = done.send(());
+        });
+        ended
+            .recv_timeout(Duration::from_secs(5))
+            .expect("events returns");
+        let answer = String::from_utf8(all(&mut client)).unwrap();
+        assert!(
+            answer.starts_with("HTTP/1.1 200 ") && answer.ends_with("\r\n\r\nretry: 1000\n\n"),
+            "{answer:?}"
+        );
     }
 
     #[test]
