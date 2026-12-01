@@ -318,3 +318,83 @@ fn an_old_shape_start_and_waiting_still_parse() {
         DaemonMessage::Waiting { job: Some(4), .. }
     ));
 }
+
+fn job_status(quiet_s: Option<u64>, possibly_stuck: bool) -> JobStatus {
+    JobStatus {
+        job: 3,
+        key: "shop/web:build".into(),
+        kind: Kind::Build,
+        class: Class::Normal,
+        submitter: "/work".into(),
+        started_at: "2026-11-17T00:00:00.000Z".into(),
+        cpu_threads: Some(0.0),
+        mem_mib: Some(10),
+        estimate: crate::estimate::estimate(&[], Kind::Build),
+        log_path: "/logs/3.log".into(),
+        quiet_s,
+        possibly_stuck,
+    }
+}
+
+#[test]
+fn a_possibly_stuck_job_round_trips_and_an_old_job_status_still_parses() {
+    let stuck = job_status(Some(720), true);
+    let text = serde_json::to_string(&stuck).unwrap();
+    assert!(
+        text.contains(r#""quiet_s":720,"possibly_stuck":true"#),
+        "{text}"
+    );
+    assert_eq!(serde_json::from_str::<JobStatus>(&text).unwrap(), stuck);
+
+    let calm = serde_json::to_string(&job_status(None, false)).unwrap();
+    assert!(!calm.contains("possibly_stuck"), "{calm}");
+
+    let mut old: serde_json::Value = serde_json::from_str(&calm).unwrap();
+    old.as_object_mut().unwrap().remove("quiet_s");
+    let old: JobStatus = serde_json::from_value(old).unwrap();
+    assert_eq!(old, job_status(None, false));
+}
+
+#[test]
+fn why_carries_the_mark_and_an_old_why_still_parses() {
+    let why = DaemonMessage::Why {
+        job: 3,
+        state: JobState::Running,
+        reason: None,
+        waited_s: None,
+        position: None,
+        ended: None,
+        kind: Some(Kind::Build),
+        quiet_s: Some(720),
+        possibly_stuck: true,
+        stuck_after_s: Some(600),
+    };
+    let text = serde_json::to_string(&why).unwrap();
+    assert_eq!(serde_json::from_str::<DaemonMessage>(&text).unwrap(), why);
+    let old: DaemonMessage =
+        serde_json::from_str(r#"{"type":"why","job":3,"state":"running"}"#).unwrap();
+    assert!(matches!(
+        old,
+        DaemonMessage::Why {
+            quiet_s: None,
+            possibly_stuck: false,
+            stuck_after_s: None,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn why_json_for_a_running_job_names_the_mark_only_when_set() {
+    assert_eq!(running_json(&Quiet::default()), "{\"kind\":\"running\"}\n");
+    let stuck = Quiet {
+        kind: Some(Kind::Build),
+        quiet_s: Some(720),
+        possibly_stuck: true,
+        stuck_after_s: Some(600),
+    };
+    assert_eq!(
+        running_json(&stuck),
+        "{\"kind\":\"running\",\"quiet_s\":720,\"possibly_stuck\":true,\"stuck_after_s\":600}\n"
+    );
+}

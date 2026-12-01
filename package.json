@@ -2,28 +2,36 @@
   "name": "taskslash-workspace",
   "private": true,
   "license": "MIT",
-  "workspaces": [
-    "packages/*",
-    "apps/*"
-  ],
+  "workspaces": {
+    "packages": [
+      "packages/*",
+      "apps/*"
+    ],
+    "catalog": {
+      "@types/bun": "1.4.5",
+      "vitest": "5.1.1"
+    }
+  },
   "type": "module",
   "scripts": {
     "taskslash": "cargo run --quiet --package taskslash --",
     "typecheck": "moon run --concurrency 3 :typecheck",
-    "lint": "moon run --concurrency 3 :lint && bun scripts/check-dashes.ts",
+    "lint": "moon run --concurrency 3 :lint && bun scripts/check-dashes.ts && knip",
     "format": "oxfmt",
     "format:check": "oxfmt --check && moon run --concurrency 3 :format-check",
     "test": "moon run --concurrency 3 :test",
-    "build": "moon run --concurrency 3 :build"
+    "build": "moon run --concurrency 3 :build",
+    "audit": "bun audit"
   },
   "devDependencies": {
     "@moonrepo/cli": "2.6.5",
-    "@types/bun": "1.4.5",
+    "@types/bun": "catalog:",
+    "knip": "6.49.0",
     "oxfmt": "0.79.0",
     "oxlint": "1.94.0",
     "oxlint-tsgolint": "7.0.2007",
     "typescript": "7.0.2",
-    "vitest": "5.1.1"
+    "vitest": "catalog:"
   },
   "trustedDependencies": [
     "@moonrepo/cli"

@@ -79,6 +79,7 @@ pub struct Mount {
 }
 
 /// The real sampler, over `/proc`, `/sys/block` and `statvfs`.
+#[derive(Debug)]
 pub struct ProcSampler {
     allowed: Vec<usize>,
     disks: Vec<String>,

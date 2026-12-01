@@ -3,7 +3,7 @@
 
 use crate::Error;
 use crate::capture::{Stop, pump, spawn_gated};
-use crate::client::{Demand, Job, Report, run_job};
+use crate::client::{Demand, GiveUp, Job, Report, run_job};
 use crate::moon::{self, Node};
 use crate::protocol::Class;
 use std::env;
@@ -225,6 +225,7 @@ fn run_node(
         argv: &argv,
         cwd: root,
         label: Some(&node.target),
+        give_up: GiveUp::Never,
     };
     let mut wall = Duration::ZERO;
     let result = run_job(socket, &job, None, |mut command, log, stop| {

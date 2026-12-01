@@ -1,6 +1,11 @@
 //! Sets `TASKSLASH_VERSION` to the crate's version and the short commit it is built from,
 //! `0.1.0 (ccdb25a)`, or the version alone outside a git checkout, so `--version` and `status` can
 //! name the build.
+//!
+//! A build that finds no git (none installed, or no checkout yet) also watches the workspace's
+//! `.git/HEAD`, so the commit appears on the first build after git can answer. While that file
+//! is missing cargo reruns this script on every build; it costs one failed `git` call, which is
+//! accepted for a build outside any checkout.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -18,7 +23,12 @@ fn main() {
     let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
     let version = match git(&["rev-parse", "--short=7", "HEAD"]) {
         Some(commit) => format!("{version} ({commit})"),
-        None => version,
+        None => {
+            let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
+            let head = manifest.join("../../.git/HEAD");
+            println!("cargo:rerun-if-changed={}", head.display());
+            version
+        }
     };
     println!("cargo:rustc-env=TASKSLASH_VERSION={version}");
     // Rebuilt when HEAD moves: HEAD itself (a checkout), the branch it names (a commit) and

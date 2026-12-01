@@ -13,7 +13,7 @@ use crate::launch;
 use crate::phases::{self, Phases};
 use crate::protocol::{
     Class, ClientMessage, DaemonMessage, JobEnded, JobEvent, JobState, KeySummary, Kind, Launch,
-    Run, Status, Was, receive, send, submitted_from,
+    Quiet, Run, Status, Was, receive, send, submitted_from,
 };
 use std::env;
 use std::ffi::OsString;
@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The exit code when the command cannot be started, as a shell uses.
 const CANNOT_RUN: i32 = 127;
@@ -64,9 +64,39 @@ impl<'a> Connection<'a> {
         self.next()
     }
 
+    /// Reads the next message from the daemon, waiting at most `limit`: `None` when it passed
+    /// first. The connection is left with no read timeout.
+    fn next_within(&mut self, limit: Duration) -> Result<Option<DaemonMessage>, Error> {
+        let stream = self.reader.get_ref();
+        stream
+            .set_read_timeout(Some(limit.max(Duration::from_millis(1))))
+            .map_err(|e| self.lost(e))?;
+        let reply = receive(&mut self.reader);
+        self.reader
+            .get_ref()
+            .set_read_timeout(None)
+            .map_err(|e| self.lost(e))?;
+        match reply {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                Ok(None)
+            }
+            reply => self.reply(reply).map(Some),
+        }
+    }
+
     /// Reads the next message from the daemon.
     fn next(&mut self) -> Result<DaemonMessage, Error> {
-        match receive(&mut self.reader).map_err(|e| self.lost(e))? {
+        let reply = receive(&mut self.reader);
+        self.reply(reply)
+    }
+
+    fn reply(&self, reply: io::Result<Option<DaemonMessage>>) -> Result<DaemonMessage, Error> {
+        match reply.map_err(|e| self.lost(e))? {
             Some(DaemonMessage::Error { message }) => {
                 Err(Error::new(format!("the daemon refused: {message}")))
             }
@@ -103,9 +133,23 @@ pub struct Demand {
     pub mem_mib: Option<u64>,
 }
 
+/// When a waiting job gives up instead of waiting on for its start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GiveUp {
+    /// Waits as long as it takes.
+    Never,
+    /// Gives up on the first `waiting` reply (`--no-wait`).
+    Now,
+    /// Gives up once it has waited this long since the submit, on the client's clock (`--timeout`).
+    After(Duration),
+}
+
 /// Runs `argv` as a job of kind `kind` and class `class` of the daemon at `socket`, once the daemon admits it (a job
 /// that has to wait says why on stderr, when queued and every 15 s). Returns the command's exit code (128+N when a
 /// signal N killed it, 127 when it cannot be started). An `Err` means the command was never run.
+///
+/// `give_up` says when to stop waiting instead: the job's connection is closed, so the daemon takes
+/// it off the queue, and the `Err` is `Error::gave_up`, naming the last reason it waited for.
 ///
 /// `argv` is passed to the child as it is; the daemon is sent a lossy UTF-8 copy.
 pub fn run(
@@ -114,6 +158,7 @@ pub fn run(
     kind: Kind,
     class: Class,
     demand: Demand,
+    give_up: GiveUp,
     argv: &[OsString],
 ) -> Result<i32, Error> {
     let cwd = env::current_dir()
@@ -126,6 +171,7 @@ pub fn run(
         argv,
         cwd: &cwd,
         label: None,
+        give_up,
     };
     let phases = Phases::from_env();
     let ran = run_job(socket, &job, phases.as_ref(), |command, log, stop| {
@@ -148,6 +194,8 @@ pub(crate) struct Job<'a> {
     pub cwd: &'a Path,
     /// Put in front of each waiting line, when several jobs of one process wait together.
     pub label: Option<&'a str>,
+    /// When to stop waiting for the start.
+    pub give_up: GiveUp,
 }
 
 /// What the client tells the daemon about a run besides its exit code.
@@ -172,6 +220,7 @@ pub(crate) fn run_job(
 ) -> Result<(i32, Report), Error> {
     let mut daemon = Connection::open(socket)?;
     phases::mark(phases, "connect");
+    let submitted = Instant::now();
     let submit = ClientMessage::Submit {
         name: job.name.clone(),
         kind: job.kind,
@@ -189,6 +238,8 @@ pub(crate) fn run_job(
     let mut reply = daemon.ask(&submit)?;
     // The never-run hint goes on the first waiting line only, and not when the caller gave a cost.
     let mut hint_due = job.demand.cpu.is_none() && job.demand.mem_mib.is_none();
+    // With a timeout: the reason of the last `waiting` reply, said when it gives up.
+    let mut last_reason: Option<Reason> = None;
     let (id, unit, launch, log, announce) = loop {
         match reply {
             DaemonMessage::Start {
@@ -222,13 +273,37 @@ pub(crate) fn run_job(
                     ),
                     None => eprintln!("{line}"),
                 }
+                match job.give_up {
+                    GiveUp::Never => {}
+                    GiveUp::Now => {
+                        return Err(Error::gave_up(format!("gave up waiting: {reason}")));
+                    }
+                    GiveUp::After(_) => last_reason = Some(reason),
+                }
             }
             DaemonMessage::Cancel { job: number, .. } => {
                 return Err(Error::new(format!("job {number} cancelled while waiting")));
             }
             other => return Err(Error::new(format!("unexpected reply {other:?}"))),
         }
-        reply = daemon.next()?;
+        reply = match (job.give_up, &last_reason) {
+            (GiveUp::After(limit), Some(reason)) => {
+                let left = limit.saturating_sub(submitted.elapsed());
+                let next = if left.is_zero() {
+                    None
+                } else {
+                    daemon.next_within(left)?
+                };
+                // Dropping the connection takes the job off the daemon's queue.
+                next.ok_or_else(|| {
+                    Error::gave_up(format!(
+                        "gave up waiting after {}s: {reason}",
+                        limit.as_secs()
+                    ))
+                })?
+            }
+            _ => daemon.next()?,
+        };
     };
     phases::mark(phases, "admit");
 
@@ -428,7 +503,8 @@ pub fn status(socket: &Path) -> Result<Status, Error> {
 pub enum Whereabouts {
     /// Waiting, with its reason, the seconds it has waited and its place in line.
     Waiting(Reason, u64, usize),
-    Running,
+    /// Running, and how quiet it is.
+    Running(Quiet),
     /// Ended since the daemon started.
     Ended(JobEnded),
 }
@@ -450,8 +526,17 @@ pub fn why(socket: &Path, job: u64) -> Result<Whereabouts, Error> {
         )),
         DaemonMessage::Why {
             state: JobState::Running,
+            kind,
+            quiet_s,
+            possibly_stuck,
+            stuck_after_s,
             ..
-        } => Ok(Whereabouts::Running),
+        } => Ok(Whereabouts::Running(Quiet {
+            kind,
+            quiet_s,
+            possibly_stuck,
+            stuck_after_s,
+        })),
         DaemonMessage::Why {
             ended: Some(ended), ..
         } => Ok(Whereabouts::Ended(ended)),
@@ -505,6 +590,7 @@ pub fn subscribe(socket: &Path) -> Result<Subscription, Error> {
 }
 
 /// A subscription to the daemon's job events, from [`subscribe`].
+#[derive(Debug)]
 pub struct Subscription {
     reader: BufReader<UnixStream>,
     socket: PathBuf,

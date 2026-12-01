@@ -1,11 +1,13 @@
 //! The `taskslash` command line: argv only, over `taskslash-core`.
 //!
 //! Exit codes: 0 ok, 1 a failure that is not usage, 2 a usage error. `taskslash run` exits with
-//! its command's code instead. `taskslash status` and `taskslash events` exit 1 when no daemon is
+//! its command's code instead, or 75 when `--no-wait` or `--timeout` gave up before the command
+//! ran. `taskslash status` and `taskslash events` exit 1 when no daemon is
 //! running, as `run` does; `events` exits 0 when the daemon hangs up. With no daemon,
 //! `taskslash history` and `taskslash logs` read the database directly, and exit 1 only when there
 //! is none (or, for `logs <job>`, always: job numbers are the daemon's). `taskslash top` exits 1
-//! when no daemon is running and 2 when stdout is not a terminal. Bare `taskslash` prints the help
+//! when no daemon is running and 2 when stdout is not a terminal. `taskslash web` runs until killed,
+//! and exits 2 without an address to listen on, 1 when it cannot listen. Bare `taskslash` prints the help
 //! and exits 0.
 //! `taskslash moon` exits 1 when any target did not pass. `taskslash cancel` exits 1 when the job is
 //! neither waiting nor running. `taskslash logs` exits 1 when the log it
@@ -22,11 +24,12 @@ use taskslash_core::Whereabouts;
 use taskslash_core::admission::{Waiting, waiting_line};
 use taskslash_core::plugin;
 use taskslash_core::protocol::{Class, Kind, LogSelect};
-use taskslash_core::{Error, HISTORY_LIMIT};
+use taskslash_core::{Error, GiveUp, HISTORY_LIMIT};
 use text::{cancel_text, estimate_text, keys_text, status_text, table, waiting_text};
 
 mod text;
 mod top;
+mod web;
 
 /// Admission control for builds and tests on this machine.
 #[derive(Parser)]
@@ -52,13 +55,19 @@ Environment:
   TASKSLASH_LOGS         the directory of job logs [default: logs beside the database]
   TASKSLASH_CLASS        the class of run and moon without --class [default: normal]
   TASKSLASH_PHASES       1: run says on stderr how long each phase of its start took
+  TASKSLASH_WEB_LISTEN   the address web listens on, without --listen
+  TASKSLASH_WEB_TOKEN    the token web asks for [default: 32 random bytes, new at each start]
 Read by the daemon:
   TASKSLASH_LOG_DAYS     days a log is kept after its job ends [default: 7]
   TASKSLASH_LOG_MIB      MiB of logs kept, oldest deleted first [default: 1024]
   TASKSLASH_CPU_SHARE    share of the CPUs jobs may commit [default: 0.85]
   TASKSLASH_MEM_SHARE    share of the memory jobs may commit [default: 0.8]
   TASKSLASH_WRITE_MIB_S  disk writes jobs may commit, MiB/s [default: 150]
-  TASKSLASH_LAUNCH       plain: run jobs as plain children, unmeasured, even with a user session";
+  TASKSLASH_LAUNCH       plain: run jobs as plain children, unmeasured, even with a user session
+  TASKSLASH_STUCK_MIN    minutes a measured job may print nothing and use no CPU before status,
+                         why and top mark it possibly stuck; only a mark, never a kill [default: 10]
+  TASKSLASH_STUCK_MIN_<KIND>
+                         the same for one kind: _TEST, _TYPECHECK, _BUILD, _BROWSER, _COMMAND";
 
 #[derive(Subcommand)]
 enum Commands {
@@ -175,8 +184,14 @@ enum Commands {
     /// `taskslash: job <n> waiting <n>s (<place> in line): <reason>` on stderr when queued and every
     /// 15 s; the first line of a key that never ran adds the CPU its kind is assumed to take.
     ///
+    /// With `--no-wait` or `--timeout` it gives up instead of waiting on: it prints
+    /// `taskslash: gave up waiting: <reason>` (`gave up waiting after <n>s: <reason>` for
+    /// `--timeout`), with the reason of the last waiting line, and the daemon takes the job off the
+    /// queue. The command never runs.
+    ///
     /// Exits with the command's exit code (128+N when signal N killed it, 127 when it cannot be
-    /// started). Exits 1 when no daemon is running, which a command's own exit 1 can also mean.
+    /// started); 75 when --no-wait or --timeout gave up before the command ran. Exits 1 when no
+    /// daemon is running, which a command's own exit 1 can also mean.
     Run {
         /// A name for the job: its key, which its estimate is learned under. Give one for anything
         /// run more than once. Without it the key is the command's first two words, or for
@@ -201,6 +216,12 @@ enum Commands {
         /// never held as never seen.
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         mem: Option<u64>,
+        /// Give up at once, exiting 75, when the job cannot start now.
+        #[arg(long, conflicts_with = "timeout")]
+        no_wait: bool,
+        /// Give up, exiting 75, once the job has waited this many seconds without starting.
+        #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
+        timeout: Option<u64>,
         /// The command and its arguments.
         #[arg(required = true, trailing_var_arg = true, value_name = "COMMAND")]
         command: Vec<OsString>,
@@ -269,6 +290,33 @@ enum Commands {
     /// itself (the reply is `{"type":"subscribed","protocol":1}`, then the event lines). Exits 0
     /// when the daemon hangs up, 1 when no daemon is running.
     Events,
+    /// Serve the job list, the machine and a job's live output to a browser on the LAN, read-only.
+    ///
+    /// The same view as `top`, for a phone or a tablet: a strip of the machine's CPU, memory and
+    /// pressure; the running jobs, the waiting ones with their reason and the newest finished runs;
+    /// and the selected job's output, followed as it grows. It is a client of the daemon, like
+    /// `top`: it starts without one (saying so once on stderr), and the page says the daemon is not
+    /// running and tries again until it answers. Nothing on the page writes: there is no cancel.
+    ///
+    /// Every request needs the token. It is `TASKSLASH_WEB_TOKEN` when set (at least 16 letters,
+    /// digits, - or _; set it for a stable URL), else 32 random bytes as hex, new at each start.
+    /// The address to open, token included, is printed once on stderr:
+    /// `http://<address>/?token=<token>`. The page keeps the token in a cookie after that first
+    /// load; a request without it gets 401. Logs can hold secrets, so give the URL only to devices
+    /// you trust, and bind to the LAN address, not 0.0.0.0, on a machine with other networks.
+    ///
+    /// To keep it running, give it a systemd user unit, `~/.config/systemd/user/taskslash-web.service`,
+    /// with `ExecStart=%h/.cargo/bin/taskslash web --listen <address>`, `Restart=on-failure` and
+    /// `EnvironmentFile=%h/.config/taskslash/web.env` holding `TASKSLASH_WEB_TOKEN=<token>`, then
+    /// `systemctl --user enable --now taskslash-web`; the README's "Web view" has the whole file.
+    ///
+    /// Runs until killed. Exits 2 when there is no address to listen on, 1 when it cannot listen.
+    Web {
+        /// The address to listen on, `<host>:<port>` (`192.168.0.10:8420`); port 0 picks a free
+        /// one. Default: `TASKSLASH_WEB_LISTEN`. Required: there is no default port.
+        #[arg(long, value_name = "HOST:PORT")]
+        listen: Option<String>,
+    },
     /// List the plugins on PATH: every executable named `taskslash-<name>`.
     ///
     /// `taskslash <name> [args...]` runs the first `taskslash-<name>` on PATH in place of taskslash,
@@ -323,8 +371,20 @@ fn main() -> ExitCode {
         Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
         Err(e) => {
             eprintln!("taskslash: {e}");
-            ExitCode::from(if e.is_usage() { 2 } else { 1 })
+            ExitCode::from(error_code(&e))
         }
+    }
+}
+
+/// The exit code for a failure: 2 for a usage error, 75 (`EX_TEMPFAIL`) when `run` gave up
+/// waiting, else 1.
+fn error_code(e: &Error) -> u8 {
+    if e.is_usage() {
+        2
+    } else if e.is_gave_up() {
+        75
+    } else {
+        1
     }
 }
 
@@ -459,8 +519,8 @@ fn why_text(at: Whereabouts, job: u64, json: bool) -> String {
             });
             format!("{}\n", line.trim_start_matches("taskslash: "))
         }
-        (Whereabouts::Running, true) => "{\"kind\":\"running\"}\n".to_owned(),
-        (Whereabouts::Running, false) => "running\n".to_owned(),
+        (Whereabouts::Running(quiet), true) => taskslash_core::protocol::running_json(&quiet),
+        (Whereabouts::Running(quiet), false) => text::running_text(&quiet),
         (Whereabouts::Ended(ended), true) => taskslash_core::protocol::ended_json(&ended),
         (Whereabouts::Ended(ended), false) => format!("{}\n", ended.sentence(job)),
     }
@@ -483,6 +543,7 @@ fn dispatch(command: Commands) -> Result<i32, Error> {
             Ok(0)
         }
         Commands::Top => top::run(&socket()?),
+        Commands::Web { listen } => web::run(&socket()?, listen),
         Commands::Events => {
             // A person at a terminal sees nothing until a job event happens; this says it is
             // connected. A tool reading stdout, or with stderr redirected, gets only the events.
@@ -502,10 +563,18 @@ fn dispatch(command: Commands) -> Result<i32, Error> {
             class: flag,
             cpu,
             mem,
+            no_wait,
+            timeout,
             command,
         } => {
             let demand = taskslash_core::Demand { cpu, mem_mib: mem };
-            taskslash_core::run(&socket()?, name, kind, class(flag), demand, &command)
+            let give_up = match (no_wait, timeout) {
+                (true, _) => GiveUp::Now,
+                (false, Some(secs)) => GiveUp::After(std::time::Duration::from_secs(secs)),
+                (false, None) => GiveUp::Never,
+            };
+            let class = class(flag);
+            taskslash_core::run(&socket()?, name, kind, class, demand, give_up, &command)
         }
         Commands::Moon {
             targets,
@@ -605,5 +674,18 @@ fn dispatch(command: Commands) -> Result<i32, Error> {
                 .map_err(|e| Error::new(format!("cannot write the status: {e}")))?;
             Ok(0)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::error_code;
+    use taskslash_core::Error;
+
+    #[test]
+    fn giving_up_exits_75_usage_2_and_any_other_failure_1() {
+        assert_eq!(error_code(&Error::gave_up("gave up waiting: busy")), 75);
+        assert_eq!(error_code(&Error::usage("bad flag")), 2);
+        assert_eq!(error_code(&Error::new("no daemon")), 1);
     }
 }

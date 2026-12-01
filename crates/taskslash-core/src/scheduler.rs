@@ -7,10 +7,12 @@ use crate::estimate::Estimate;
 use crate::measure::{Live, LiveReading};
 use crate::order;
 use crate::order::{Active, Class, Queued};
-use crate::protocol::{JobState, Kind};
+use crate::protocol::{JobState, Kind, Quiet};
 use crate::sampler::MachineSnapshot;
 use crate::store::RunPressure;
+use crate::stuck::{QUIET_CPU_THREADS, StuckAfter};
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::fs;
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -62,6 +64,11 @@ pub struct Running {
     /// `None` on the plain launch path, where nothing measures the job.
     live: Option<LiveReading>,
     pressure: PressureSum,
+    /// Since when it has printed nothing and used next to no CPU, as of the last sample; `None`
+    /// while it is not quiet, and always when it is unmeasured or its log is missing.
+    quiet_since: Option<Instant>,
+    /// Its log's length at the last sample.
+    log_len: u64,
 }
 
 /// The sums of the machine's `some avg10` pressures over the samples taken while a job ran.
@@ -94,6 +101,8 @@ pub struct Scheduler {
     machine: MachineSnapshot,
     /// The unmanaged use of the newest samples, newest last.
     unmanaged: VecDeque<Use>,
+    /// How long a job of each kind may be quiet before it is marked possibly stuck.
+    stuck_after: StuckAfter,
 }
 
 impl Scheduler {
@@ -104,7 +113,15 @@ impl Scheduler {
             limits,
             machine,
             unmanaged: VecDeque::new(),
+            stuck_after: StuckAfter::default(),
         }
+    }
+
+    /// As `new`, marking a job possibly stuck after `stuck_after` instead of the default.
+    #[must_use]
+    pub fn with_stuck_after(mut self, stuck_after: StuckAfter) -> Self {
+        self.stuck_after = stuck_after;
+        self
     }
 
     /// Queues `job`; `admit` sends on `start` when it may run.
@@ -176,6 +193,8 @@ impl Scheduler {
                         unknown,
                         live: None,
                         pressure: PressureSum::default(),
+                        quiet_since: None,
+                        log_len: 0,
                     },
                 );
             }
@@ -312,6 +331,47 @@ impl Scheduler {
             p.mem += machine.memory.pressure.some_avg10;
             p.io += machine.io.pressure.some_avg10;
             p.samples += 1;
+        }
+        self.track_quiet(Instant::now());
+    }
+
+    /// Notes, as of `now`, which running jobs are quiet: measured, their log no longer than at the
+    /// last sample, and using under `QUIET_CPU_THREADS`. Anything else ends a quiet spell.
+    fn track_quiet(&mut self, now: Instant) {
+        for r in self.running.values_mut() {
+            let live = r.live.as_ref().and_then(|l| *lock(l));
+            let len = fs::metadata(&r.job.log)
+                .ok()
+                .filter(fs::Metadata::is_file)
+                .map(|m| m.len());
+            let quiet = matches!(
+                (live, len),
+                (Some(live), Some(len)) if len <= r.log_len && live.cpu_threads < QUIET_CPU_THREADS
+            );
+            r.quiet_since = if quiet {
+                r.quiet_since.or(Some(now))
+            } else {
+                None
+            };
+            r.log_len = len.unwrap_or(0);
+        }
+    }
+
+    /// How quiet running job `id` is as of `now`; `None` when it is not running.
+    pub fn quiet(&self, id: u64, now: Instant) -> Option<Quiet> {
+        self.running.get(&id).map(|r| self.quiet_of(r, now))
+    }
+
+    fn quiet_of(&self, r: &Running, now: Instant) -> Quiet {
+        let after = self.stuck_after.of(r.job.kind);
+        let quiet = r
+            .quiet_since
+            .map(|since| now.saturating_duration_since(since));
+        Quiet {
+            kind: Some(r.job.kind),
+            quiet_s: quiet.map(|q| q.as_secs()),
+            possibly_stuck: quiet.is_some_and(|q| q >= after),
+            stuck_after_s: Some(after.as_secs()),
         }
     }
 }

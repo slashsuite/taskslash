@@ -468,7 +468,7 @@ fn history_takes_a_limit_and_a_directory() {
 
 #[test]
 fn a_database_on_disk_is_written_ahead_and_not_synced_on_every_row() {
-    let dir = std::env::temp_dir().join(format!("tks-wal-{}", std::process::id()));
+    let dir = env::temp_dir().join(format!("tks-wal-{}", std::process::id()));
     // A failed earlier run with the same pid may have left its row.
     let _ = std::fs::remove_dir_all(&dir);
     let store = Store::open(&dir.join("runs.db")).unwrap();

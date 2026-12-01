@@ -1,0 +1,590 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="referrer" content="no-referrer" />
+    <title>TaskSlash</title>
+    <style>
+      :root {
+        --bg: #f7f7f5;
+        --panel: #ffffff;
+        --line: #dedcd6;
+        --text: #1d1d1b;
+        --muted: #5d5b55;
+        --accent: #2456c9;
+        --select: #e6edfb;
+        --pass: #1d7a3e;
+        --fail: #b42318;
+        --warn: #9a5b00;
+        --log-bg: #fbfbfa;
+        --banner: #fff3e0;
+        color-scheme: light dark;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #131416;
+          --panel: #1b1c1f;
+          --line: #2f3136;
+          --text: #e9e8e4;
+          --muted: #a5a39c;
+          --accent: #8bb0ff;
+          --select: #23304b;
+          --pass: #6fd08f;
+          --fail: #ff8a7a;
+          --warn: #f0b45a;
+          --log-bg: #101113;
+          --banner: #3a2a12;
+        }
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html {
+        -webkit-text-size-adjust: 100%;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        font:
+          16px/1.45 system-ui,
+          -apple-system,
+          "Segoe UI",
+          sans-serif;
+        padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom)
+          env(safe-area-inset-left);
+      }
+      header {
+        display: flex;
+        align-items: baseline;
+        gap: 12px;
+        padding: 12px 16px 4px;
+      }
+      h1 {
+        font-size: 16px;
+        font-weight: 700;
+        margin: 0;
+        letter-spacing: 0.02em;
+      }
+      .small {
+        font-size: 14px;
+        color: var(--muted);
+      }
+      #banner {
+        margin: 8px 16px;
+        padding: 10px 14px;
+        border-radius: 8px;
+        background: var(--banner);
+        border: 1px solid var(--warn);
+      }
+      #banner[hidden] {
+        display: none;
+      }
+      #machine {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        padding: 8px 16px 12px;
+        margin: 0;
+      }
+      #machine div {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        padding: 6px 12px;
+        min-width: 120px;
+        flex: 1 1 120px;
+      }
+      #machine dt {
+        font-size: 14px;
+        color: var(--muted);
+      }
+      #machine dd {
+        margin: 0;
+        font-variant-numeric: tabular-nums;
+        font-weight: 600;
+      }
+      main {
+        display: grid;
+        grid-template-columns: minmax(300px, 400px) 1fr;
+        gap: 12px;
+        padding: 0 16px 16px;
+        height: calc(100dvh - 150px);
+        min-height: 420px;
+      }
+      #jobs {
+        overflow-y: auto;
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 10px;
+      }
+      h2 {
+        font-size: 14px;
+        font-weight: 600;
+        color: var(--muted);
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        margin: 0;
+        padding: 12px 14px 6px;
+        position: sticky;
+        top: 0;
+        background: var(--panel);
+      }
+      ul {
+        list-style: none;
+        margin: 0;
+        padding: 0 6px 6px;
+      }
+      li button {
+        display: block;
+        width: 100%;
+        text-align: left;
+        font: inherit;
+        color: inherit;
+        background: none;
+        border: 0;
+        border-radius: 8px;
+        padding: 8px 10px;
+        cursor: pointer;
+        min-height: 44px;
+      }
+      li button:hover {
+        background: var(--select);
+      }
+      li button[aria-current="true"] {
+        background: var(--select);
+        box-shadow: inset 3px 0 0 var(--accent);
+      }
+      .row {
+        display: flex;
+        gap: 8px;
+        align-items: baseline;
+      }
+      .key {
+        font-weight: 600;
+        overflow-wrap: anywhere;
+        flex: 1;
+      }
+      .when {
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+      }
+      .pass {
+        color: var(--pass);
+      }
+      .fail {
+        color: var(--fail);
+      }
+      .warn {
+        color: var(--warn);
+      }
+      .empty {
+        padding: 4px 14px 10px;
+      }
+      #out {
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        overflow: hidden;
+      }
+      #out-head {
+        padding: 10px 14px;
+        border-bottom: 1px solid var(--line);
+      }
+      #out-title {
+        font-weight: 600;
+        overflow-wrap: anywhere;
+      }
+      #log {
+        flex: 1;
+        margin: 0;
+        padding: 10px 14px;
+        overflow-y: auto;
+        background: var(--log-bg);
+        font:
+          16px/1.4 ui-monospace,
+          "SF Mono",
+          Menlo,
+          Consolas,
+          monospace;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+      @media (max-width: 760px) {
+        main {
+          display: block;
+          height: auto;
+        }
+        #jobs {
+          max-height: none;
+          margin-bottom: 12px;
+        }
+        #out {
+          height: 70dvh;
+          min-height: 360px;
+        }
+        #machine div {
+          min-width: 96px;
+          flex-basis: 96px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>TaskSlash</h1>
+      <span class="small" id="daemon"></span>
+    </header>
+    <div id="banner" role="status" hidden></div>
+    <dl id="machine" aria-label="Machine"></dl>
+    <main>
+      <nav id="jobs" aria-label="Jobs">
+        <h2>Running</h2>
+        <ul id="running"></ul>
+        <h2>Waiting</h2>
+        <ul id="waiting"></ul>
+        <h2>Finished</h2>
+        <ul id="finished"></ul>
+      </nav>
+      <section id="out" aria-label="Output">
+        <div id="out-head">
+          <div id="out-title">Pick a job to see its output</div>
+          <div class="small" id="out-sub"></div>
+        </div>
+        <pre id="log" tabindex="0"></pre>
+      </section>
+    </main>
+    <script>
+      "use strict";
+      // The token came in the URL; the server set it as a cookie, so take it out of the address bar.
+      if (location.search) history.replaceState(null, "", location.pathname);
+
+      const $ = (id) => document.getElementById(id);
+      const KEEP = 400000; // characters of output kept in the pane
+      let status = null,
+        recent = [],
+        selected = null,
+        daemonUp = null;
+      let log = { id: null, offset: null, decoder: null, timer: null, busy: false };
+
+      function el(tag, cls, text) {
+        const e = document.createElement(tag);
+        if (cls) e.className = cls;
+        if (text !== undefined) e.textContent = text;
+        return e;
+      }
+      function worktree(submitter) {
+        const parts = (submitter || "").split("/").filter(Boolean);
+        return parts.length ? parts[parts.length - 1] : submitter || "";
+      }
+      function duration(s) {
+        s = Math.max(0, Math.round(s));
+        if (s < 60) return s + "s";
+        if (s < 3600) return Math.floor(s / 60) + "m" + String(s % 60).padStart(2, "0") + "s";
+        return (
+          Math.floor(s / 3600) + "h" + String(Math.floor((s % 3600) / 60)).padStart(2, "0") + "m"
+        );
+      }
+      function since(at) {
+        const t = Date.parse(at);
+        return isNaN(t) ? "-" : duration((Date.now() - t) / 1000);
+      }
+      function ordinal(n) {
+        const s = ["th", "st", "nd", "rd"],
+          v = n % 100;
+        return n + (s[(v - 20) % 10] || s[v] || s[0]);
+      }
+      function pct(x) {
+        return Math.round(x) + "%";
+      }
+      function gib(mib) {
+        return (mib / 1024).toFixed(1) + " GiB";
+      }
+
+      function banner(text) {
+        const b = $("banner");
+        b.hidden = !text;
+        b.textContent = text || "";
+      }
+
+      function renderMachine() {
+        const box = $("machine");
+        box.replaceChildren();
+        if (!status) return;
+        const m = status.machine;
+        const used = m.memory.total_mib - m.memory.available_mib;
+        const io = m.io.pressure;
+        const cells = [
+          ["CPU busy", pct(m.cpu.busy * 100) + " of " + m.cpu.threads],
+          ["CPU pressure", pct(m.cpu.pressure.some_avg10)],
+          ["Memory", gib(used) + " / " + gib(m.memory.total_mib)],
+          ["Memory pressure", pct(m.memory.pressure.some_avg10)],
+          ["IO pressure", pct(io.some_avg10)],
+          ["Load", m.load.map((l) => l.toFixed(2)).join(" ")],
+        ];
+        for (const [label, value] of cells) {
+          const d = el("div");
+          d.append(el("dt", "", label), el("dd", "", value));
+          box.append(d);
+        }
+        const info = status.daemon;
+        $("daemon").textContent = info
+          ? "daemon " + info.version + ", up " + since(info.started_at)
+          : "";
+      }
+
+      function item(list, id, top, bottom, extra) {
+        const li = el("li");
+        const b = el("button");
+        b.type = "button";
+        b.setAttribute("aria-current", String(selected === id));
+        const row = el("div", "row");
+        row.append(...top);
+        b.append(row);
+        if (bottom) b.append(el("div", "small", bottom));
+        if (extra) b.append(extra);
+        b.addEventListener("click", () => select(id));
+        li.append(b);
+        list.append(li);
+      }
+
+      function renderJobs() {
+        const running = $("running"),
+          waiting = $("waiting"),
+          finished = $("finished");
+        running.replaceChildren();
+        waiting.replaceChildren();
+        finished.replaceChildren();
+        const jobs = status ? status.jobs : [],
+          queue = status ? status.waiting : [];
+        for (const j of jobs) {
+          const bits = [worktree(j.submitter), j.class];
+          if (j.cpu_threads != null) bits.push(j.cpu_threads.toFixed(1) + " CPU");
+          if (j.mem_mib != null) bits.push(j.mem_mib + " MiB");
+          const stuck = j.possibly_stuck
+            ? el(
+                "div",
+                "small warn",
+                "possibly stuck: no output and no CPU for " + duration(j.quiet_s || 0),
+              )
+            : null;
+          item(
+            running,
+            "job/" + j.job,
+            [el("span", "key", j.key), el("span", "when small", since(j.started_at))],
+            "job " + j.job + " · " + bits.join(" · "),
+            stuck,
+          );
+        }
+        for (const w of queue) {
+          item(
+            waiting,
+            "job/" + w.job,
+            [el("span", "key", w.key), el("span", "when small", duration(w.waited_s))],
+            "job " +
+              w.job +
+              " · " +
+              worktree(w.submitter) +
+              " · " +
+              ordinal(w.position) +
+              " in line",
+            el("div", "small", w.reason),
+          );
+        }
+        for (const r of recent) {
+          const ok = r.exit_code === 0;
+          const code = r.exit_code == null ? "no exit code" : ok ? "passed" : "exit " + r.exit_code;
+          const bits = [worktree(r.submitter), duration(r.wall_ms / 1000)];
+          if (r.cached) bits.push("cached");
+          item(
+            finished,
+            "run/" + r.id,
+            [el("span", "key", r.key), el("span", "when small " + (ok ? "pass" : "fail"), code)],
+            "run " + r.id + " · " + bits.join(" · ") + " · " + since(r.started_at) + " ago",
+          );
+        }
+        if (!jobs.length) running.append(el("li", "empty small", "nothing running"));
+        if (!queue.length) waiting.append(el("li", "empty small", "nothing waiting"));
+        if (!recent.length) finished.append(el("li", "empty small", "no finished runs yet"));
+        renderTitle();
+      }
+
+      function describe(id) {
+        if (!id) return null;
+        const [what, n] = id.split("/");
+        const num = Number(n);
+        if (what === "run") {
+          const r = recent.find((x) => x.id === num);
+          return {
+            title: r ? r.key : "run " + n,
+            sub: r ? "run " + n + " · " + worktree(r.submitter) : "run " + n,
+          };
+        }
+        const j = status && status.jobs.find((x) => x.job === num);
+        if (j) return { title: j.key, sub: "job " + n + " · running for " + since(j.started_at) };
+        const w = status && status.waiting.find((x) => x.job === num);
+        if (w) return { title: w.key, sub: "job " + n + " · waiting: " + w.reason, waiting: true };
+        return { title: "job " + n, sub: "job " + n + " · ended" };
+      }
+
+      function renderTitle() {
+        const d = describe(selected);
+        if (!d) return;
+        $("out-title").textContent = d.title;
+        $("out-sub").textContent = d.sub;
+      }
+
+      function select(id, quiet) {
+        if (selected === id) return;
+        selected = id;
+        clearTimeout(log.timer);
+        log = { id, offset: null, decoder: new TextDecoder(), timer: null, busy: false };
+        $("log").textContent = "";
+        renderJobs();
+        if (!quiet && matchMedia("(max-width: 760px)").matches)
+          $("out").scrollIntoView({ behavior: "smooth" });
+        pollLog();
+      }
+
+      // Colour and cursor codes a terminal would act on; the pane shows plain text.
+      const ANSI = /\x1b\[[0-9;?]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
+
+      function appendLog(text, reset) {
+        const pre = $("log");
+        const atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
+        let all =
+          (reset ? "" : pre.textContent) + text.replace(ANSI, "").replace(/\r(?!\n)/g, "\n");
+        if (all.length > KEEP) {
+          all = all.slice(all.length - KEEP);
+          const nl = all.indexOf("\n");
+          if (nl >= 0) all = all.slice(nl + 1);
+        }
+        pre.textContent = all;
+        if (atBottom || reset) pre.scrollTop = pre.scrollHeight;
+      }
+
+      async function pollLog() {
+        const mine = log;
+        if (!mine.id || mine.busy) return;
+        mine.busy = true;
+        let again = 1000;
+        try {
+          const url = "/api/log/" + mine.id + (mine.offset == null ? "" : "?from=" + mine.offset);
+          const res = await fetch(url, { cache: "no-store" });
+          if (mine !== log) return;
+          if (res.status === 200) {
+            const bytes = new Uint8Array(await res.arrayBuffer());
+            if (mine !== log) return;
+            const reset = res.headers.get("X-Log-Reset") === "1";
+            if (reset) mine.decoder = new TextDecoder();
+            const text = mine.decoder.decode(bytes, { stream: true });
+            if (res.headers.get("X-Log-Missing") === "1") {
+              const d = describe(mine.id);
+              $("log").textContent =
+                d && d.waiting ? "Waiting: no output yet." : "This run has no log.";
+              mine.placeholder = true;
+            } else if (text || !mine.placeholder) {
+              // The first real output replaces a placeholder rather than following it.
+              appendLog(text, reset || mine.offset == null || mine.placeholder);
+              mine.placeholder = false;
+            }
+            mine.offset = Number(res.headers.get("X-Next-Offset") || 0);
+            if (bytes.length >= 1048576) again = 0;
+          } else if (res.status === 404) {
+            $("log").textContent = (await res.text()).trim();
+            mine.placeholder = true;
+            mine.offset = null;
+          } else if (res.status === 503) {
+            again = 2000;
+          }
+        } catch (e) {
+          again = 2000;
+        } finally {
+          mine.busy = false;
+          if (mine === log) mine.timer = setTimeout(pollLog, again);
+        }
+      }
+
+      async function getJSON(url) {
+        const res = await fetch(url, { cache: "no-store" });
+        if (res.status === 401) throw new Error("token");
+        if (!res.ok) throw new Error(String(res.status));
+        return res.json();
+      }
+
+      async function pollStatus() {
+        try {
+          status = await getJSON("/api/status");
+          if (daemonUp === false) refreshRecent();
+          daemonUp = true;
+          banner("");
+        } catch (e) {
+          daemonUp = false;
+          status = null;
+          banner(
+            e.message === "token"
+              ? "This page needs the address with its token. Open the URL taskslash web printed."
+              : "The daemon is not running. Trying again every second.",
+          );
+        }
+        renderMachine();
+        renderJobs();
+        // Until a job is picked, show the first running one, as top does.
+        if (!selected && status) {
+          const first = status.jobs[0] || status.waiting[0];
+          if (first) select("job/" + first.job, true);
+        }
+      }
+
+      async function refreshRecent() {
+        try {
+          recent = (await getJSON("/api/recent")).runs || [];
+          renderJobs();
+        } catch (e) {
+          /* the status poll says why */
+        }
+      }
+
+      let soon = null;
+      let soonRecent = false;
+      function refreshSoon(withRecent) {
+        clearTimeout(soon);
+        soonRecent = soonRecent || withRecent;
+        soon = setTimeout(() => {
+          pollStatus();
+          if (soonRecent) refreshRecent();
+          soonRecent = false;
+        }, 100);
+      }
+
+      function listen() {
+        const source = new EventSource("/api/events");
+        source.addEventListener("subscribed", () => refreshSoon(true));
+        source.addEventListener("message", (m) => {
+          let e;
+          try {
+            e = JSON.parse(m.data).event;
+          } catch (_) {
+            return;
+          }
+          if (!e) return;
+          refreshSoon(e.type === "finished" || e.type === "dropped");
+        });
+        source.addEventListener("error", () => {
+          // A closed stream (the server was restarted) is opened again; a live one retries by itself.
+          if (source.readyState === EventSource.CLOSED) setTimeout(listen, 2000);
+        });
+      }
+
+      pollStatus();
+      refreshRecent();
+      setInterval(pollStatus, 1000);
+      listen();
+    </script>
+  </body>
+</html>

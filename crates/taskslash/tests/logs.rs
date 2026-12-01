@@ -500,7 +500,7 @@ fn running_jobs(scratch: &Scratch) -> Vec<u64> {
         .unwrap()
         .iter()
         .map(|j| {
-            let path = std::path::Path::new(j["log_path"].as_str().unwrap());
+            let path = Path::new(j["log_path"].as_str().unwrap());
             assert!(path.extension().is_some_and(|e| e == "log"), "{j}");
             j["job"].as_u64().unwrap()
         })

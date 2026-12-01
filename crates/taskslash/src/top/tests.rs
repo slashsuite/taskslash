@@ -31,6 +31,8 @@ fn running(job: u64, key: &str) -> JobStatus {
         mem_mib: None,
         estimate: estimate(&[], Kind::Test),
         log_path: format!("/logs/{job}.log"),
+        quiet_s: None,
+        possibly_stuck: false,
     }
 }
 
@@ -454,6 +456,26 @@ fn c_cancels_a_running_or_waiting_job_only_when_pressed_twice() {
 }
 
 #[test]
+fn a_resubscribe_between_the_two_c_presses_cancels_nothing() {
+    let mut app = App::new();
+    app.status(status(vec![running(1, "old")], vec![]));
+    assert_eq!(app.cancel_key(), None);
+    app.resubscribed();
+    app.status(status(vec![running(1, "new")], vec![]));
+    assert_eq!(
+        app.cancel_key(),
+        None,
+        "the first press after a restart only asks again"
+    );
+    assert!(
+        app.notice
+            .as_deref()
+            .unwrap()
+            .contains("press c again to cancel job 1")
+    );
+}
+
+#[test]
 fn question_mark_shows_every_key_and_the_footer_names_them() {
     let mut app = App::new();
     app.status(status(vec![], vec![]));
@@ -474,4 +496,23 @@ fn question_mark_shows_every_key_and_the_footer_names_them() {
     }
     app.toggle_help();
     assert!(!screen(&app, 140, 16).contains("show or hide these keys"));
+}
+
+#[test]
+fn a_possibly_stuck_job_shows_the_mark_in_its_row_and_title() {
+    let mut stuck = running(7, "web:build");
+    stuck.quiet_s = Some(725);
+    stuck.possibly_stuck = true;
+    let mut app = App::new();
+    app.status(status(vec![stuck, running(8, "web:test")], vec![]));
+    let rows = app.rows();
+    let text = row_text(rows[0]);
+    assert!(text.contains("stuck? 12m05s"), "{text}");
+    assert!(row_text(rows[1]).contains("running"));
+    assert!(!row_text(rows[1]).contains("stuck"));
+    assert!(
+        screen(&app, 140, 12).contains("job 7 web:build: running, possibly stuck, quiet 12m05s"),
+        "{}",
+        screen(&app, 140, 12)
+    );
 }

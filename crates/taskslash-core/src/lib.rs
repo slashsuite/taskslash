@@ -36,10 +36,11 @@ pub mod sampler;
 mod scheduler;
 mod socket;
 mod store;
+mod stuck;
 
 pub use client::{
-    Cancelled, Demand, Subscription, Whereabouts, cancel, events, history, keys, logs, recent, run,
-    status, submitter, subscribe, why,
+    Cancelled, Demand, GiveUp, Subscription, Whereabouts, cancel, events, history, keys, logs,
+    recent, run, status, submitter, subscribe, why,
 };
 pub use daemon::serve;
 pub use moon::target_key;
@@ -53,19 +54,26 @@ pub const VERSION: &str = env!("TASKSLASH_VERSION");
 
 use std::fmt;
 
-/// A failure the command line prints as `taskslash: <message>` and exits 1 on, or 2 on a usage
-/// error.
+/// A failure the command line prints as `taskslash: <message>` and exits 1 on, 2 on a usage
+/// error, or 75 when `run` gave up waiting.
 #[derive(Debug)]
 pub struct Error {
     message: String,
-    usage: bool,
+    kind: ErrorKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErrorKind {
+    Failed,
+    Usage,
+    GaveUp,
 }
 
 impl Error {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
-            usage: false,
+            kind: ErrorKind::Failed,
         }
     }
 
@@ -73,12 +81,24 @@ impl Error {
     pub fn usage(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
-            usage: true,
+            kind: ErrorKind::Usage,
+        }
+    }
+
+    /// `run` gave up waiting for its job to start (`--no-wait` or `--timeout`); the command never ran.
+    pub fn gave_up(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            kind: ErrorKind::GaveUp,
         }
     }
 
     pub fn is_usage(&self) -> bool {
-        self.usage
+        self.kind == ErrorKind::Usage
+    }
+
+    pub fn is_gave_up(&self) -> bool {
+        self.kind == ErrorKind::GaveUp
     }
 }
 

@@ -15,6 +15,7 @@ use crate::protocol::{
 use crate::sampler::{FileSampler, MachineSampler, MachineSnapshot, ProcSampler};
 use crate::scheduler::{Scheduler, lock};
 use crate::store::Store;
+use crate::stuck::StuckAfter;
 use std::collections::HashMap;
 use std::fs::{self, DirBuilder};
 use std::io::BufReader;
@@ -63,6 +64,7 @@ pub fn serve(path: &Path, db: &Path) -> Result<(), Error> {
     let store = Store::open(db)?;
     let limits = Limits::from_env()?;
     let retention = Retention::from_env()?;
+    let stuck_after = StuckAfter::from_env()?;
     let logs = logs::logs_dir(db);
     logs::create_dir(&logs)?;
     let mut machine = sampler()?;
@@ -87,7 +89,7 @@ pub fn serve(path: &Path, db: &Path) -> Result<(), Error> {
         retention,
         store: Mutex::new(store),
         next_job: AtomicU64::new(1),
-        scheduler: Mutex::new(Scheduler::new(limits, first.clone())),
+        scheduler: Mutex::new(Scheduler::new(limits, first.clone()).with_stuck_after(stuck_after)),
         machine: Mutex::new(first),
         events: events::Bus::default(),
         ended: Mutex::new(EndedJobs::new(ENDED_JOBS)),
@@ -346,7 +348,12 @@ impl Daemon {
     /// Where job `id` is and, when it waits, why; when it ended since the daemon started, what
     /// became of it.
     fn why(&self, job: u64) -> DaemonMessage {
-        let (state, waiting) = self.scheduler().whereabouts(job);
+        let (state, waiting, quiet) = {
+            let scheduler = self.scheduler();
+            let (state, waiting) = scheduler.whereabouts(job);
+            (state, waiting, scheduler.quiet(job, Instant::now()))
+        };
+        let quiet = quiet.unwrap_or_default();
         let (reason, waited_s, position) = match waiting {
             Some((reason, waited_s, position)) => (Some(reason), Some(waited_s), Some(position)),
             None => (None, None, None),
@@ -370,6 +377,10 @@ impl Daemon {
             waited_s,
             position,
             ended,
+            kind: quiet.kind,
+            quiet_s: quiet.quiet_s,
+            possibly_stuck: quiet.possibly_stuck,
+            stuck_after_s: quiet.stuck_after_s,
         }
     }
 
