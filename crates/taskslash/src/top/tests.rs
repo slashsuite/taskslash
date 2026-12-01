@@ -456,6 +456,26 @@ fn c_cancels_a_running_or_waiting_job_only_when_pressed_twice() {
 }
 
 #[test]
+fn a_resubscribe_between_the_two_c_presses_cancels_nothing() {
+    let mut app = App::new();
+    app.status(status(vec![running(1, "old")], vec![]));
+    assert_eq!(app.cancel_key(), None);
+    app.resubscribed();
+    app.status(status(vec![running(1, "new")], vec![]));
+    assert_eq!(
+        app.cancel_key(),
+        None,
+        "the first press after a restart only asks again"
+    );
+    assert!(
+        app.notice
+            .as_deref()
+            .unwrap()
+            .contains("press c again to cancel job 1")
+    );
+}
+
+#[test]
 fn question_mark_shows_every_key_and_the_footer_names_them() {
     let mut app = App::new();
     app.status(status(vec![], vec![]));
