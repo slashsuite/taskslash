@@ -1,6 +1,6 @@
 # TaskSlash facts
 
-Checked against main at 8e46c54 on 2026-12-01.
+Checked against main at 2eacaf0 on 2026-12-01.
 
 ## What it is
 TaskSlash stops builds and tests that start at the same time from overloading one computer: each one waits in a queue until your computer has capacity for it. It is early (alpha), version 0.1.0; `taskslash --version` also names the commit it was built from.
@@ -23,6 +23,7 @@ TaskSlash stops builds and tests that start at the same time from overloading on
 - `top`: `taskslash top` shows the machine's load and pressure, the running and waiting jobs, the newest finished runs, and the selected job's output on one live terminal screen, from which you can page a log or cancel a job.
 - `possibly-stuck`: A measured job that has printed nothing and used next to no CPU for 10 minutes (set per kind) is marked possibly stuck, with how long it has been quiet, in `taskslash status`, `taskslash why <job>` and `taskslash top`, also as JSON; the mark only reports and never stops or slows the job.
 - `events`: `taskslash events` prints one JSON line per job queued, started and finished, for other tools to follow.
+- `web-view`: `taskslash web --listen <address>` shows the machine, the running, waiting and finished jobs and a job's live output in a browser on your network, read-only, behind a token printed in the URL to open.
 - `command-plugins`: A program named `taskslash-<name>` on `PATH` runs as `taskslash <name>` unless `<name>` is a built-in command, and `taskslash plugins` lists them.
 - `desktop-proof`: On one desktop, three gates and two browser runs started together stayed under the pressure lines through TaskSlash, and the whole load finished sooner than without it, though each browser run took longer (docs/proof/phase-1.md).
 - `no-release`: There is no release you can install yet: you build it from source with cargo.

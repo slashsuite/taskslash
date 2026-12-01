@@ -1,6 +1,6 @@
 # TaskSlash features
 
-Checked against main at 0658bc8 on 2026-12-01.
+Checked against main at 2eacaf0 on 2026-12-01.
 
 ## Command line
 - `daemon-queue`: Run the daemon that holds the queue, decides when each submitted job starts and records each run; it runs until killed. How to reach it: `taskslash daemon`. Source: `crates/taskslash/src/main.rs:286`.
@@ -28,7 +28,7 @@ Checked against main at 0658bc8 on 2026-12-01.
 - `possibly-stuck`: Mark a running job possibly stuck, with how long it has been quiet, once it has printed nothing and used next to no CPU for longer than its kind's threshold; the mark only reports and never kills or slows the job, and an unmeasured job is never marked. How to reach it: `taskslash status`, `taskslash why <job>`, `taskslash top`, each with `--json` where it has one. Source: `crates/taskslash-core/src/stuck.rs`, `crates/taskslash-core/src/scheduler.rs`.
 - `env-stuck`: Change how many minutes a job may be quiet before it is marked possibly stuck (10 by default), for every kind or for one kind. How to reach it: `TASKSLASH_STUCK_MIN`, `TASKSLASH_STUCK_MIN_TEST`, `TASKSLASH_STUCK_MIN_TYPECHECK`, `TASKSLASH_STUCK_MIN_BUILD`, `TASKSLASH_STUCK_MIN_BROWSER`, `TASKSLASH_STUCK_MIN_COMMAND`. Source: `crates/taskslash-core/src/stuck.rs`.
 - `env-phases`: Make `taskslash run` say on stderr, when the job ends, how many milliseconds each start phase took (connect, admit, launch, command, drain, report), for the start benchmark. How to reach it: `TASKSLASH_PHASES=1`. Source: `crates/taskslash-core/src/phases.rs`.
-- `no-web-app`: There is no web app and no HTTP API: every feature is reached through the `taskslash` command line and the daemon's socket. Source: `crates/taskslash/src/main.rs`.
+- `web-view`: Serve the machine strip, the running, waiting and finished jobs and the selected job's live output to a browser on the LAN, read-only, behind a token taken from `TASKSLASH_WEB_TOKEN` or made at each start and printed once on stderr in the URL to open; the page follows light or dark mode and says when no daemon answers. How to reach it: `taskslash web --listen <host:port>`, `TASKSLASH_WEB_LISTEN`, `TASKSLASH_WEB_TOKEN`. Source: `crates/taskslash/src/main.rs:315`, `crates/taskslash/src/web.rs`, `crates/taskslash/src/web/index.html`.
 
 ## Plugins
 - `command-plugins`: Run a program named `taskslash-<name>` on `PATH` as `taskslash <name>` when `<name>` is not a built-in command; the plugin gets `TASKSLASH_PROTOCOL`, `TASKSLASH_BIN` and, when the socket path resolves, `TASKSLASH_SOCKET` in its environment, and its exit code is taskslash's. How to reach it: `taskslash <name> [args...]`. Source: `crates/taskslash/src/main.rs:287`, `crates/taskslash-core/src/plugin.rs`.
