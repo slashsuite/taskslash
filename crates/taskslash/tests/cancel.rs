@@ -424,6 +424,35 @@ fn timeout_admitted_before_its_deadline_runs_the_command() {
 }
 
 #[test]
+fn timeout_admitted_then_cancelled_after_its_deadline_still_ends_the_command() {
+    let daemon = Daemon::start("timeout-cancel");
+    let holder = daemon.spawn("holder", "sleep 600");
+    let held = daemon.running("holder");
+    let mut waiter = daemon.spawn_flagged("waiter", &["--timeout", "3"], "sleep 5; exit 3", &[]);
+    daemon.waiting("waiter");
+
+    // Freed well inside the 3 s, so the run starts with time left on the wait's read timeout.
+    stop_holder(&daemon, held, holder);
+    let job = daemon.running("waiter");
+    let started = Instant::now();
+    // Cancelled once the leftover time has run out: the run phase must still hear the daemon.
+    let at = started + Duration::from_secs(4);
+    while Instant::now() < at {
+        assert!(
+            waiter.try_wait().unwrap().is_none(),
+            "the run ended before the cancel"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    let (code, _, stderr) = daemon.cancel(job, &["--grace", "0"]);
+    assert_eq!(code, Some(0), "{stderr}");
+
+    let (code, stderr) = ended(waiter, 5);
+    assert_eq!(code, Some(137), "{stderr}\n{}", daemon.log());
+    assert!(!stderr.contains("could not report job"), "{stderr}");
+}
+
+#[test]
 fn no_wait_with_a_timeout_or_a_zero_timeout_is_a_usage_error() {
     let daemon = Daemon::start("give-up-usage");
     for flags in [&["--no-wait", "--timeout", "1"][..], &["--timeout", "0"]] {
