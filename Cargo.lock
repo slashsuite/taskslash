@@ -926,6 +926,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "taskslash-benchmark"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "taskslash-core"
 version = "0.1.0"
 dependencies = [

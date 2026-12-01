@@ -12,6 +12,7 @@ projects:
   core: "crates/taskslash-core"
   bin: "crates/taskslash"
   floor: "crates/taskslash-floor"
+  benchmark: "crates/taskslash-benchmark"
   scripts: "scripts"
 
 vcs:

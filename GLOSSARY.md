@@ -42,3 +42,21 @@ _Avoid_: gate (alone: the gate is the checks on a pull request)
 
 **Unmanaged load**:
 Machine use that no managed job accounts for.
+
+**Calm**:
+Of a run: measured, with the machine's CPU pressure during it known and not over the pressure gate.
+_Avoid_: quiet, idle
+
+## Benchmark
+
+**Benchmark**:
+A comparison of two or more sides on the wall time of their calm runs.
+_Avoid_: bench (alone: the floor's start benchmark is another thing)
+
+**Side**:
+One of the things a benchmark compares: a command, a commit or a flag variation.
+_Avoid_: variant, arm, candidate
+
+**Verdict**:
+A benchmark's finding on whether one side's wall time really differs from another's, and by how much.
+_Avoid_: result, winner
