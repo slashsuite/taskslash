@@ -429,6 +429,51 @@ fn without_a_daemon_web_starts_and_status_is_503_until_one_answers() {
 }
 
 #[test]
+fn idle_sockets_without_the_token_cannot_keep_a_browser_out() {
+    let mut dir = Dir::with_daemon();
+    let addr = dir.web();
+    // A page's event stream, open before the idle sockets come.
+    let mut events = TcpStream::connect(&addr).unwrap();
+    events
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    write!(events, "GET {} HTTP/1.1\r\n\r\n", with_token("/api/events")).unwrap();
+    let mut events = BufReader::new(events);
+    let mut next = || {
+        let mut line = String::new();
+        events.read_line(&mut line).expect("a line within 20 s");
+        assert!(!line.is_empty(), "the event stream ended");
+        line
+    };
+    while next() != "event: subscribed\n" {}
+
+    // Twice as many idle sockets as the old cap left room for: none sends a head.
+    let mut idle: Vec<TcpStream> = (0..128)
+        .map(|_| TcpStream::connect(&addr).unwrap())
+        .collect();
+    let page = get(&addr, &with_token("/"));
+    assert_eq!(page.code, 200, "a browser still gets the page");
+    let status = get(&addr, &with_token("/api/status"));
+    assert_eq!(status.code, 200, "and its polls still answer");
+
+    // The stream opened before them keeps its heartbeat (every 15 s).
+    while next() != ": heartbeat\n" {}
+
+    // Every idle socket was closed, by its head deadline or to make room, with no answer.
+    for socket in &mut idle {
+        socket
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let mut buf = [0u8; 64];
+        assert_eq!(
+            socket.read(&mut buf).unwrap(),
+            0,
+            "an idle socket is closed"
+        );
+    }
+}
+
+#[test]
 fn a_missing_listen_address_exits_2() {
     let dir = Dir::new();
     let out = dir.run(&["web"]);

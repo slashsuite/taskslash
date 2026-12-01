@@ -228,9 +228,23 @@
           height: 70dvh;
           min-height: 360px;
         }
+        #machine {
+          display: grid;
+          grid-template-columns: 1fr 1fr;
+        }
         #machine div {
-          min-width: 96px;
-          flex-basis: 96px;
+          min-width: 0;
+        }
+        #machine dt,
+        #machine dd {
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }
+        #log {
+          white-space: pre;
+          overflow-wrap: normal;
+          overflow-x: auto;
         }
       }
     </style>
