@@ -290,7 +290,11 @@ pub enum DaemonMessage {
     /// The answer to `status`.
     Status(Box<Status>),
     /// The answer to `why`: `reason`, `waited_s` and `position` are set when `state` is `waiting`,
-    /// and `ended` when `state` is `not_found` but the daemon remembers the job ending.
+    /// and `ended` when `state` is `not_found` but the daemon remembers the job ending. When
+    /// `state` is `running`: `kind` and `stuck_after_s`, how long a job of its kind may be quiet
+    /// before it is marked; `quiet_s`, how long it has printed nothing and used next to no CPU
+    /// (`None` while it is not quiet, and always when it is unmeasured); and `possibly_stuck`, set
+    /// once `quiet_s` reaches `stuck_after_s`. A daemon older than these leaves them out.
     Why {
         job: u64,
         state: JobState,
@@ -302,6 +306,14 @@ pub enum DaemonMessage {
         position: Option<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ended: Option<JobEnded>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<Kind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quiet_s: Option<u64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        possibly_stuck: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stuck_after_s: Option<u64>,
     },
     /// The answer to `log`: `None` when nothing matches.
     Log { found: Option<LogFound> },
@@ -553,6 +565,41 @@ pub fn history_json(estimate: &Estimate, runs: &[Run]) -> String {
         runs: &'a [Run],
     }
     let mut text = serde_json::to_string_pretty(&History { estimate, runs }).unwrap_or_default();
+    text.push('\n');
+    text
+}
+
+/// How quiet a running job is, as `why` answers: its kind, how long a job of that kind may be
+/// quiet before it is marked, how long it has been quiet (`None` while it is not, or when nothing
+/// measures it), and whether it is marked possibly stuck.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Quiet {
+    pub kind: Option<Kind>,
+    pub quiet_s: Option<u64>,
+    pub possibly_stuck: bool,
+    pub stuck_after_s: Option<u64>,
+}
+
+/// A running job as one line of JSON, as `taskslash why <job> --json` prints it:
+/// `{"kind":"running"}`, with `quiet_s`, `possibly_stuck` and `stuck_after_s` when set.
+pub fn running_json(quiet: &Quiet) -> String {
+    #[derive(Serialize)]
+    struct Why {
+        kind: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        quiet_s: Option<u64>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        possibly_stuck: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stuck_after_s: Option<u64>,
+    }
+    let mut text = serde_json::to_string(&Why {
+        kind: "running",
+        quiet_s: quiet.quiet_s,
+        possibly_stuck: quiet.possibly_stuck,
+        stuck_after_s: quiet.stuck_after_s,
+    })
+    .unwrap_or_default();
     text.push('\n');
     text
 }

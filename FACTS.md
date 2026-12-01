@@ -1,6 +1,6 @@
 # TaskSlash facts
 
-Checked against main at 9c41cdf on 2026-11-28.
+Checked against main at 0658bc8 on 2026-12-01.
 
 ## What it is
 TaskSlash stops builds and tests that start at the same time from overloading one computer: each one waits in a queue until your computer has capacity for it. It is early (alpha), version 0.1.0; `taskslash --version` also names the commit it was built from.
@@ -20,6 +20,7 @@ TaskSlash stops builds and tests that start at the same time from overloading on
 - `history`: `taskslash history` lists every job name with runs, and `taskslash history <name>` prints a job's estimate and what its last runs cost and where they ran; an unknown name exits 1 and suggests names like it. It works with no daemon running, reading the database. Inside a moon workspace, `taskslash history <project>:<task>` finds that target's runs under the repository's name, which is its `origin` remote's name, so every clone and worktree of it shares one history.
 - `status`: `taskslash status` shows the daemon's version and how long it has run, the machine's load, pressure, memory, disks and the running and waiting jobs with the worktree each came from and how long each has run, or that no job runs or waits, also as JSON.
 - `top`: `taskslash top` shows the machine's load and pressure, the running and waiting jobs, the newest finished runs, and the selected job's output on one live terminal screen, from which you can page a log or cancel a job.
+- `possibly-stuck`: A measured job that has printed nothing and used next to no CPU for 10 minutes (set per kind) is marked possibly stuck, with how long it has been quiet, in `taskslash status`, `taskslash why <job>` and `taskslash top`, also as JSON; the mark only reports and never stops or slows the job.
 - `events`: `taskslash events` prints one JSON line per job queued, started and finished, for other tools to follow.
 - `command-plugins`: A program named `taskslash-<name>` on `PATH` runs as `taskslash <name>` unless `<name>` is a built-in command, and `taskslash plugins` lists them.
 - `desktop-proof`: On one desktop, three gates and two browser runs started together stayed under the pressure lines through TaskSlash, and the whole load finished sooner than without it, though each browser run took longer (docs/proof/phase-1.md).

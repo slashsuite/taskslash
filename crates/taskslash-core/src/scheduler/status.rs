@@ -4,15 +4,22 @@ use super::{Scheduler, lock, round};
 use crate::order;
 use crate::procfs;
 use crate::protocol::{JobStatus, WaitingStatus};
+use std::time::Instant;
 
 impl Scheduler {
     /// The running jobs, oldest first, and the waiting ones in the last pass's order.
     pub fn status(&self) -> (Vec<JobStatus>, Vec<WaitingStatus>) {
+        self.status_at(Instant::now())
+    }
+
+    /// As `status`, measuring how long each job has been quiet up to `now`.
+    pub fn status_at(&self, now: Instant) -> (Vec<JobStatus>, Vec<WaitingStatus>) {
         let jobs = self
             .running
             .values()
             .map(|r| {
                 let live = r.live.as_ref().and_then(|live| *lock(live));
+                let quiet = self.quiet_of(r, now);
                 JobStatus {
                     job: r.job.id,
                     key: r.job.key.clone(),
@@ -24,6 +31,8 @@ impl Scheduler {
                     mem_mib: live.map(|l| l.mem_mib),
                     estimate: r.job.estimate.clone(),
                     log_path: r.job.log.to_string_lossy().into_owned(),
+                    quiet_s: quiet.quiet_s,
+                    possibly_stuck: quiet.possibly_stuck,
                 }
             })
             .collect();

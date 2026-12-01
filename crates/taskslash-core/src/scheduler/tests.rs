@@ -4,6 +4,7 @@ use super::*;
 use crate::admission::tests::machine;
 use crate::estimate::estimate;
 use std::sync::mpsc::{self, Receiver};
+use std::time::Duration;
 
 fn submit(s: &mut Scheduler, id: u64, key: &str) -> Receiver<Admitted> {
     let (start, started) = mpsc::channel();
@@ -175,4 +176,167 @@ fn a_measured_job_below_its_estimate_does_not_hide_outside_load() {
         reason.to_string().starts_with("cpu needs 4.0, free 1.0"),
         "{reason}"
     );
+}
+
+/// A scratch directory for one test's logs, removed when it drops.
+struct Logs(PathBuf);
+
+impl Logs {
+    fn new(test: &str) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("taskslash-quiet-{}-{test}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    /// A log holding `text`.
+    fn with(&self, name: &str, text: &str) -> PathBuf {
+        let path = self.0.join(name);
+        fs::write(&path, text).unwrap();
+        path
+    }
+}
+
+impl Drop for Logs {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Starts job `id` of `kind` writing to `log`; keep the receiver, or it never runs.
+fn start(s: &mut Scheduler, id: u64, kind: Kind, log: PathBuf) -> Receiver<Admitted> {
+    let (start, started) = mpsc::channel();
+    let job = Job {
+        id,
+        key: format!("key-{id}"),
+        kind,
+        estimate: estimate(&[], kind),
+        vouched: true,
+        class: Class::Normal,
+        submitter: "/work".into(),
+        log,
+    };
+    s.submit(job, start);
+    s.admit(|_| true);
+    assert!(s.running.contains_key(&id), "job {id} started");
+    started
+}
+
+/// Gives job `id` a live reading of `cpu_threads`, returning it to change later.
+fn measure(s: &mut Scheduler, id: u64, cpu_threads: f64) -> LiveReading {
+    let live = LiveReading::default();
+    *lock(&live) = Some(Live {
+        cpu_threads,
+        mem_mib: 10,
+        peak_mem_mib: 10,
+        write_mib_s: 0.0,
+    });
+    s.set_live(id, live.clone());
+    live
+}
+
+const MIN: Duration = Duration::from_secs(60);
+
+#[test]
+fn a_job_quiet_past_its_threshold_is_marked_possibly_stuck() {
+    let logs = Logs::new("marked");
+    let mut s = Scheduler::new(Limits::default(), machine());
+    let _a = start(&mut s, 1, Kind::Build, logs.with("1.log", "compiling\n"));
+    measure(&mut s, 1, 0.0);
+    let t0 = Instant::now();
+    s.track_quiet(t0);
+    assert_eq!(
+        s.quiet(1, t0).unwrap().quiet_s,
+        None,
+        "the log grew from nothing"
+    );
+    s.track_quiet(t0 + MIN);
+    let almost = s.quiet(1, t0 + 10 * MIN).unwrap();
+    assert_eq!(almost.quiet_s, Some(540));
+    assert!(!almost.possibly_stuck);
+    let marked = s.quiet(1, t0 + 13 * MIN).unwrap();
+    assert_eq!(
+        marked,
+        Quiet {
+            kind: Some(Kind::Build),
+            quiet_s: Some(720),
+            possibly_stuck: true,
+            stuck_after_s: Some(600),
+        }
+    );
+    let (jobs, _) = s.status_at(t0 + 13 * MIN);
+    assert_eq!(jobs[0].quiet_s, Some(720));
+    assert!(jobs[0].possibly_stuck);
+    assert!(s.quiet(2, t0).is_none(), "a job that is not running");
+}
+
+#[test]
+fn output_or_cpu_clears_the_mark() {
+    let logs = Logs::new("cleared");
+    let log = logs.with("1.log", "compiling\n");
+    let mut s = Scheduler::new(Limits::default(), machine());
+    let _a = start(&mut s, 1, Kind::Build, log.clone());
+    let live = measure(&mut s, 1, 0.0);
+    let t0 = Instant::now();
+    s.track_quiet(t0);
+    s.track_quiet(t0 + MIN);
+    assert!(s.quiet(1, t0 + 20 * MIN).unwrap().possibly_stuck);
+
+    fs::write(&log, "compiling\nlinking\n").unwrap();
+    s.track_quiet(t0 + 20 * MIN);
+    let q = s.quiet(1, t0 + 40 * MIN).unwrap();
+    assert_eq!((q.quiet_s, q.possibly_stuck), (None, false), "the log grew");
+
+    s.track_quiet(t0 + 21 * MIN);
+    assert!(
+        s.quiet(1, t0 + 40 * MIN).unwrap().possibly_stuck,
+        "quiet again"
+    );
+    lock(&live).as_mut().unwrap().cpu_threads = 0.5;
+    s.track_quiet(t0 + 40 * MIN);
+    let q = s.quiet(1, t0 + 60 * MIN).unwrap();
+    assert_eq!((q.quiet_s, q.possibly_stuck), (None, false), "it used CPU");
+}
+
+#[test]
+fn an_unmeasured_job_or_one_with_no_log_is_never_marked() {
+    let logs = Logs::new("never");
+    let mut s = Scheduler::new(Limits::default(), machine());
+    let _a = start(&mut s, 1, Kind::Build, logs.with("1.log", ""));
+    let _b = start(&mut s, 2, Kind::Build, logs.0.join("missing.log"));
+    measure(&mut s, 2, 0.0);
+    let t0 = Instant::now();
+    for minutes in 0..30 {
+        s.track_quiet(t0 + minutes * MIN);
+    }
+    for id in [1, 2] {
+        let q = s.quiet(id, t0 + 60 * MIN).unwrap();
+        assert_eq!((q.quiet_s, q.possibly_stuck), (None, false), "job {id}");
+    }
+}
+
+#[test]
+fn a_per_kind_threshold_applies_to_that_kind_only() {
+    let logs = Logs::new("per-kind");
+    let stuck = StuckAfter::from_vars(|name| {
+        (name == "TASKSLASH_STUCK_MIN_BUILD").then(|| "30".to_owned())
+    })
+    .unwrap();
+    let mut s = Scheduler::new(Limits::default(), machine()).with_stuck_after(stuck);
+    let _a = start(&mut s, 1, Kind::Build, logs.with("1.log", ""));
+    let _b = start(&mut s, 2, Kind::Test, logs.with("2.log", ""));
+    measure(&mut s, 1, 0.0);
+    measure(&mut s, 2, 0.0);
+    let t0 = Instant::now();
+    s.track_quiet(t0);
+    let (build, test) = (
+        s.quiet(1, t0 + 15 * MIN).unwrap(),
+        s.quiet(2, t0 + 15 * MIN).unwrap(),
+    );
+    assert_eq!(
+        (build.stuck_after_s, build.possibly_stuck),
+        (Some(1800), false)
+    );
+    assert_eq!((test.stuck_after_s, test.possibly_stuck), (Some(600), true));
+    assert!(s.quiet(1, t0 + 30 * MIN).unwrap().possibly_stuck);
 }

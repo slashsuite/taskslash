@@ -551,7 +551,11 @@ pub fn row_text(row: Row<'_>) -> String {
     let job = id_text(row.id());
     let (state, key, submitter, class) = match row {
         Row::Running(j) => (
-            "running".to_owned(),
+            if j.possibly_stuck {
+                format!("stuck? {}", duration(j.quiet_s.unwrap_or(0) as f64))
+            } else {
+                "running".to_owned()
+            },
             j.key.as_str(),
             j.submitter.as_str(),
             j.class.to_string(),
@@ -677,6 +681,12 @@ fn render_pane(app: &App, frame: &mut Frame, area: Rect) {
     let row = app.selected_row();
     let title = match row {
         None => " output ".to_owned(),
+        Some(Row::Running(j)) if j.possibly_stuck => format!(
+            " job {} {}: running, possibly stuck, quiet {} ",
+            j.job,
+            j.key,
+            duration(j.quiet_s.unwrap_or(0) as f64)
+        ),
         Some(Row::Running(j)) => format!(" job {} {}: running ", j.job, j.key),
         Some(Row::Waiting(w)) => format!(" job {} {}: waiting ", w.job, w.key),
         Some(Row::Recent(r)) => match r.id {

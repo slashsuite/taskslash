@@ -70,12 +70,18 @@ fn the_help_lists_commands_by_use_then_examples_and_every_setting() {
         "MEM_SHARE",
         "WRITE_MIB_S",
         "LAUNCH",
+        "STUCK_MIN",
     ] {
         assert!(
             environment.contains(&format!("\n  TASKSLASH_{name} ")),
             "TASKSLASH_{name} missing: {help}"
         );
     }
+    assert!(
+        environment.contains("\n  TASKSLASH_STUCK_MIN_<KIND>\n")
+            && environment.contains("_TEST, _TYPECHECK, _BUILD, _BROWSER, _COMMAND"),
+        "the per-kind thresholds are missing: {help}"
+    );
 }
 
 #[test]

@@ -58,7 +58,11 @@ Read by the daemon:
   TASKSLASH_CPU_SHARE    share of the CPUs jobs may commit [default: 0.85]
   TASKSLASH_MEM_SHARE    share of the memory jobs may commit [default: 0.8]
   TASKSLASH_WRITE_MIB_S  disk writes jobs may commit, MiB/s [default: 150]
-  TASKSLASH_LAUNCH       plain: run jobs as plain children, unmeasured, even with a user session";
+  TASKSLASH_LAUNCH       plain: run jobs as plain children, unmeasured, even with a user session
+  TASKSLASH_STUCK_MIN    minutes a measured job may print nothing and use no CPU before status,
+                         why and top mark it possibly stuck; only a mark, never a kill [default: 10]
+  TASKSLASH_STUCK_MIN_<KIND>
+                         the same for one kind: _TEST, _TYPECHECK, _BUILD, _BROWSER, _COMMAND";
 
 #[derive(Subcommand)]
 enum Commands {
@@ -459,8 +463,8 @@ fn why_text(at: Whereabouts, job: u64, json: bool) -> String {
             });
             format!("{}\n", line.trim_start_matches("taskslash: "))
         }
-        (Whereabouts::Running, true) => "{\"kind\":\"running\"}\n".to_owned(),
-        (Whereabouts::Running, false) => "running\n".to_owned(),
+        (Whereabouts::Running(quiet), true) => taskslash_core::protocol::running_json(&quiet),
+        (Whereabouts::Running(quiet), false) => text::running_text(&quiet),
         (Whereabouts::Ended(ended), true) => taskslash_core::protocol::ended_json(&ended),
         (Whereabouts::Ended(ended), false) => format!("{}\n", ended.sentence(job)),
     }

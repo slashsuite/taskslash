@@ -46,6 +46,13 @@ pub struct JobStatus {
     pub estimate: Estimate,
     /// The file its output is copied into.
     pub log_path: String,
+    /// How long it has printed nothing and used next to no CPU, in seconds: `None` while it is not
+    /// quiet, and always when nothing measures it. A daemon older than this field leaves it out.
+    #[serde(default)]
+    pub quiet_s: Option<u64>,
+    /// It has been quiet for longer than its kind's threshold. Only reported; nothing acts on it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub possibly_stuck: bool,
 }
 
 /// A queued job: how long it has waited, its 1-based place in the queue, and why: `reason` as the
