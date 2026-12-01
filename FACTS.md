@@ -1,6 +1,6 @@
 # TaskSlash facts
 
-Checked against main at 0658bc8 on 2026-12-01.
+Checked against main at 2eacaf0 on 2026-12-01.
 
 ## What it is
 TaskSlash stops builds and tests that start at the same time from overloading one computer: each one waits in a queue until your computer has capacity for it. It is early (alpha), version 0.1.0; `taskslash --version` also names the commit it was built from.
@@ -14,6 +14,7 @@ TaskSlash stops builds and tests that start at the same time from overloading on
 - `priority-classes`: A job has a priority class (urgent, flake, interactive, normal, background), and within a class the worktree using the least of the machine goes first.
 - `waiting-reason`: A job that waits says its job number and why on stderr, naming the three biggest jobs that hold it and counting the rest, and the first time a job that never ran waits it says what it was assumed to take. `taskslash why <job>` prints the same reason, also as JSON, or for a job that ended since the daemon started, its run and exit code; `taskslash why` with no job lists every waiting job and why.
 - `cancel`: `taskslash cancel <job>` stops a job from any terminal of the same user: a waiting job leaves the queue without running, and a running job's command gets SIGTERM, then SIGKILL after a grace period (10 seconds unless `--grace` says otherwise), and its run is recorded with the code it ended with.
+- `give-up-waiting`: `taskslash run --no-wait` gives up at once when the job cannot start now, and `taskslash run --timeout <seconds>` gives up once it has waited that long. Either prints the reason it was waiting for, takes the job off the queue without running it, and exits 75.
 - `orphaned-command`: When a `taskslash run` or `taskslash moon` dies before its command ends, the daemon stops what is left of the command (SIGTERM, then SIGKILL 10 seconds on), counts the job as running until it is gone, and records the run with no exit code. A `taskslash run` or `taskslash moon` holds each command it starts until the daemon has its pid, so one killed in between leaves no command at all.
 - `moon-targets`: `taskslash moon <targets>` runs moon targets as one job per target, each once, after its dependencies passed, and ends with a line per target naming the key its run is recorded under and, for a failed target, the command that prints its log; a target that matches nothing lists the projects or tasks that do exist. A repository with a `scripts/moon.ts` wrapper at its root has moon run through it (`bun scripts/moon.ts`), as its own scripts do.
 - `job-logs`: Every job's output is kept in a log file of its own until it passes a set age or the logs pass a set size, and `taskslash logs` prints it, by job (running or ended since the daemon started), run, name or the last failure in your worktree (or on the whole machine with `--all`), after a line saying whose run it is, its exit code and when it started. With no daemon running, it still prints a run's log by run, name or last failure, reading the database.
@@ -22,6 +23,7 @@ TaskSlash stops builds and tests that start at the same time from overloading on
 - `top`: `taskslash top` shows the machine's load and pressure, the running and waiting jobs, the newest finished runs, and the selected job's output on one live terminal screen, from which you can page a log or cancel a job.
 - `possibly-stuck`: A measured job that has printed nothing and used next to no CPU for 10 minutes (set per kind) is marked possibly stuck, with how long it has been quiet, in `taskslash status`, `taskslash why <job>` and `taskslash top`, also as JSON; the mark only reports and never stops or slows the job.
 - `events`: `taskslash events` prints one JSON line per job queued, started and finished, for other tools to follow.
+- `web-view`: `taskslash web --listen <address>` shows the machine, the running, waiting and finished jobs and a job's live output in a browser on your network, read-only, behind a token printed in the URL to open.
 - `command-plugins`: A program named `taskslash-<name>` on `PATH` runs as `taskslash <name>` unless `<name>` is a built-in command, and `taskslash plugins` lists them.
 - `desktop-proof`: On one desktop, three gates and two browser runs started together stayed under the pressure lines through TaskSlash, and the whole load finished sooner than without it, though each browser run took longer (docs/proof/phase-1.md).
 - `no-release`: There is no release you can install yet: you build it from source with cargo.

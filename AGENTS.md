@@ -92,7 +92,8 @@ hardcoded `/tmp`.
 1. **Exit codes are a contract.** `taskslash` exits 0 on success, 1 when the run failed for a
    reason that is not usage, 2 on a usage error. `taskslash run` exits with its command's code
    instead (128+N when signal N killed it, 127 when it cannot be started); it exits 1 itself only
-   when it never ran the command (no daemon, a refused job).
+   when it never ran the command (no daemon, a refused job), and 75 when --no-wait or --timeout
+   gave up before the command ran.
 2. **The TypeScript code writes through `process.stdout` / `process.stderr`**, not `console` (the
    lint bans it outside `scripts/`).
 3. **A secret is read from the environment, never from the tree.**

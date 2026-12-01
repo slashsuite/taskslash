@@ -39,6 +39,7 @@ taskslash history gate --json             # the same, as {"estimate": ..., "runs
 taskslash status                          # is this machine busy, and with what
 taskslash status --json                   # the same, as one line of JSON
 taskslash top                             # the machine, the jobs and their output, live
+taskslash web --listen 192.168.0.10:8420  # the same, read-only, in a browser on the LAN
 taskslash logs 7                          # what job 7 has printed so far, running or ended
 taskslash logs 7 -f                       # the same, followed until it ends
 taskslash logs --last gate                # the newest run of "gate", running or not
@@ -450,6 +451,71 @@ events because it read them too slowly, or when the daemon stops answering (top 
 
 `top` exits 1 with the message `status` prints when no daemon answers, and 2 when stdout is not a
 terminal.
+
+### Web view
+
+`taskslash web` serves what `top` shows to a browser, for a phone or a tablet on the same network.
+It is read-only: nothing on the page cancels or changes a job.
+
+```bash
+taskslash web --listen 192.168.0.10:8420  # or TASKSLASH_WEB_LISTEN; port 0 picks a free one
+# taskslash web: http://192.168.0.10:8420/?token=4f1c...
+```
+
+- **The address** is required, from `--listen` or `TASKSLASH_WEB_LISTEN`; without one it exits 2,
+  and it exits 1 when it cannot listen there. Bind to the LAN address, not `0.0.0.0`, on a machine
+  with other networks.
+- **The token** guards every request, the page and each `/api/` route alike: without it the answer
+  is 401 with no body. It is `TASKSLASH_WEB_TOKEN` when set (at least 16 letters, digits, `-` or
+  `_`; set it for a URL that stays the same), else 32 random bytes as hex, new at each start. The
+  URL to open, token included, is printed once on stderr. The first load moves the token into a
+  cookie (`HttpOnly`, `SameSite=Strict`) and out of the address bar. Logs can hold secrets, so open
+  the URL only on devices you trust.
+- **The page** has the machine strip (CPU busy and pressure, memory, memory and IO pressure, load),
+  the job list (running, then waiting with the reason each waits, then the newest 50 finished runs)
+  and the selected job's output, followed as it is written. It follows the device's light or dark
+  setting and loads nothing from outside the machine.
+- **Without a daemon** it starts anyway, says so once on stderr, and the page says the daemon is
+  not running and tries again every second until it answers.
+
+Only GET is answered (anything else is 405). The routes the page uses:
+
+| Route | Answers |
+| --- | --- |
+| `/api/status` | what `taskslash status --json` prints; 503 when no daemon answers |
+| `/api/recent` | the newest 50 recorded runs |
+| `/api/events` | Server-Sent Events: one `data:` line per daemon event, as `taskslash events` prints it |
+| `/api/log/job/<n>?from=<offset>`, `/api/log/run/<id>?from=<offset>` | a job's or a run's log from a byte offset, at most 1 MiB, with the next offset in `X-Next-Offset`; with no `from`, the last 64 KiB; a `from` past the end starts again from 0 (`X-Log-Reset: 1`); an unknown job or run is 404 |
+
+To keep it running, give it a systemd user unit of its own, next to the daemon's. Put the token in
+a file outside the repo, so the URL stays the same across restarts:
+
+```bash
+mkdir -p ~/.config/taskslash
+printf 'TASKSLASH_WEB_TOKEN=%s\n' "$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')" > ~/.config/taskslash/web.env
+chmod 600 ~/.config/taskslash/web.env
+```
+
+`~/.config/systemd/user/taskslash-web.service`:
+
+```ini
+[Unit]
+Description=TaskSlash web view, read-only, on the LAN
+After=taskslash.service
+
+[Service]
+ExecStart=%h/.cargo/bin/taskslash web --listen 192.168.0.10:8420
+EnvironmentFile=%h/.config/taskslash/web.env
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+```bash
+systemctl --user daemon-reload && systemctl --user enable --now taskslash-web
+journalctl --user -u taskslash-web        # the URL to open, token included
+```
 
 ### Plugins
 
