@@ -1,4 +1,4 @@
-//! `taskslash cancel` through a real `taskslash daemon` and real `taskslash run`s, on whichever launch
+//! `taskslash cancel`, and `taskslash run --no-wait` and `--timeout` giving up, through a real `taskslash daemon` and real `taskslash run`s, on whichever launch
 //! path the daemon chose (`scope` with a systemd user session, `plain` without). The fake machine
 //! keeps admission off this machine's real pressure and use; a second never-seen job always waits behind the first.
 
@@ -76,15 +76,26 @@ impl Daemon {
 
     /// `spawn`, with `env` set on the client.
     fn spawn_with(&self, name: &str, script: &str, env: &[(&str, &Path)]) -> Child {
-        Self::command(
-            &self.dir,
-            &["run", "--name", name, "--", "sh", "-c", script],
-        )
-        .envs(env.iter().copied())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("taskslash run starts")
+        self.spawn_flagged(name, &[], script, env)
+    }
+
+    /// `spawn_with`, with `flags` given to `run` before the command.
+    fn spawn_flagged(
+        &self,
+        name: &str,
+        flags: &[&str],
+        script: &str,
+        env: &[(&str, &Path)],
+    ) -> Child {
+        let mut args = vec!["run", "--name", name];
+        args.extend_from_slice(flags);
+        args.extend_from_slice(&["--", "sh", "-c", script]);
+        Self::command(&self.dir, &args)
+            .envs(env.iter().copied())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("taskslash run starts")
     }
 
     fn run(&self, args: &[&str]) -> Output {
@@ -295,6 +306,133 @@ fn cancelling_a_job_the_daemon_does_not_hold_exits_1() {
         stderr,
         "taskslash: job 999 is not waiting or running\n  (taskslash status lists jobs)\n"
     );
+}
+
+/// The job number on the first waiting line in `stderr` (`taskslash: job <n> waiting ...`).
+fn waiting_job(stderr: &str) -> u64 {
+    stderr
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("taskslash: job ")?
+                .split_once(" waiting ")?
+                .0
+                .parse()
+                .ok()
+        })
+        .unwrap_or_else(|| panic!("no waiting line: {stderr}"))
+}
+
+/// The reason on the first waiting line in `stderr`, without the never-run hint.
+fn waiting_reason(stderr: &str) -> &str {
+    let line = stderr.lines().next().unwrap_or_default();
+    let reason = line.split_once("): ").map_or(line, |(_, reason)| reason);
+    reason
+        .split_once(" (never run before:")
+        .map_or(reason, |(reason, _)| reason)
+}
+
+/// Polls the daemon's log until it says job `job` left the queue, for at most 5 s.
+fn left_the_queue(daemon: &Daemon, job: u64) {
+    let line = format!("job {job} left the queue");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !daemon.log().contains(&line) {
+        assert!(Instant::now() < deadline, "no '{line}': {}", daemon.log());
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Stops the holder of a test, so it leaves nothing behind.
+fn stop_holder(daemon: &Daemon, held: u64, holder: Child) {
+    let (code, _, stderr) = daemon.cancel(held, &["--grace", "0"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let (code, _) = ended(holder, 5);
+    assert_eq!(code, Some(137), "{}", daemon.log());
+}
+
+#[test]
+fn no_wait_behind_a_held_job_gives_up_with_75_and_leaves_the_queue() {
+    let daemon = Daemon::start("no-wait-held");
+    let holder = daemon.spawn("holder", "sleep 600");
+    let held = daemon.running("holder");
+    let ran = daemon.dir.join("ran");
+    let script = format!("touch {}", ran.display());
+    let waiter = daemon.spawn_flagged("waiter", &["--no-wait"], &script, &[]);
+
+    let (code, stderr) = ended(waiter, 5);
+    assert_eq!(code, Some(75), "{stderr}");
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(lines.len(), 2, "{stderr}");
+    let reason = waiting_reason(&stderr);
+    assert_eq!(lines[1], format!("taskslash: gave up waiting: {reason}"));
+    assert!(!ran.exists(), "the command ran");
+    left_the_queue(&daemon, waiting_job(&stderr));
+    assert_eq!(daemon.status()["waiting"], serde_json::json!([]));
+
+    stop_holder(&daemon, held, holder);
+}
+
+#[test]
+fn no_wait_on_an_idle_daemon_runs_the_command() {
+    let daemon = Daemon::start("no-wait-free");
+    let run = daemon.spawn_flagged("free", &["--no-wait"], "exit 3", &[]);
+    let (code, stderr) = ended(run, 5);
+    assert_eq!(code, Some(3), "{stderr}");
+}
+
+#[test]
+fn timeout_behind_a_held_job_gives_up_with_75_after_its_seconds() {
+    let daemon = Daemon::start("timeout-held");
+    let holder = daemon.spawn("holder", "sleep 600");
+    let held = daemon.running("holder");
+    let ran = daemon.dir.join("ran");
+    let script = format!("touch {}", ran.display());
+    let started = Instant::now();
+    let waiter = daemon.spawn_flagged("waiter", &["--timeout", "2"], &script, &[]);
+
+    // Well under the daemon's 15 s between waiting lines: the client keeps its own deadline.
+    let (code, stderr) = ended(waiter, 6);
+    let took = started.elapsed();
+    assert_eq!(code, Some(75), "{stderr}");
+    assert!(took >= Duration::from_secs(2), "gave up after {took:?}");
+    assert!(took < Duration::from_secs(5), "gave up after {took:?}");
+    let reason = waiting_reason(&stderr);
+    assert!(
+        stderr.ends_with(&format!(
+            "taskslash: gave up waiting after 2s: {reason}
+"
+        )),
+        "{stderr}"
+    );
+    assert!(!ran.exists(), "the command ran");
+    left_the_queue(&daemon, waiting_job(&stderr));
+
+    stop_holder(&daemon, held, holder);
+}
+
+#[test]
+fn timeout_admitted_before_its_deadline_runs_the_command() {
+    let daemon = Daemon::start("timeout-admitted");
+    let holder = daemon.spawn("holder", "sleep 600");
+    let held = daemon.running("holder");
+    let waiter = daemon.spawn_flagged("waiter", &["--timeout", "30"], "exit 3", &[]);
+    daemon.waiting("waiter");
+
+    stop_holder(&daemon, held, holder);
+    let (code, stderr) = ended(waiter, 10);
+    assert_eq!(code, Some(3), "{stderr}");
+    assert!(!stderr.contains("gave up"), "{stderr}");
+}
+
+#[test]
+fn no_wait_and_timeout_together_are_a_usage_error() {
+    let daemon = Daemon::start("give-up-usage");
+    for flags in [&["--no-wait", "--timeout", "1"][..], &["--timeout", "0"]] {
+        let mut args = vec!["run"];
+        args.extend_from_slice(flags);
+        args.extend_from_slice(&["--", "true"]);
+        let out = daemon.run(&args);
+        assert_eq!(out.status.code(), Some(2), "{flags:?}: {out:?}");
+    }
 }
 
 /// Whether `pid` has ended: no such process, a zombie its parent has yet to reap, or one being
