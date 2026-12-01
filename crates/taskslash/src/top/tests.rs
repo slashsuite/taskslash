@@ -31,6 +31,8 @@ fn running(job: u64, key: &str) -> JobStatus {
         mem_mib: None,
         estimate: estimate(&[], Kind::Test),
         log_path: format!("/logs/{job}.log"),
+        quiet_s: None,
+        possibly_stuck: false,
     }
 }
 
@@ -474,4 +476,23 @@ fn question_mark_shows_every_key_and_the_footer_names_them() {
     }
     app.toggle_help();
     assert!(!screen(&app, 140, 16).contains("show or hide these keys"));
+}
+
+#[test]
+fn a_possibly_stuck_job_shows_the_mark_in_its_row_and_title() {
+    let mut stuck = running(7, "web:build");
+    stuck.quiet_s = Some(725);
+    stuck.possibly_stuck = true;
+    let mut app = App::new();
+    app.status(status(vec![stuck, running(8, "web:test")], vec![]));
+    let rows = app.rows();
+    let text = row_text(rows[0]);
+    assert!(text.contains("stuck? 12m05s"), "{text}");
+    assert!(row_text(rows[1]).contains("running"));
+    assert!(!row_text(rows[1]).contains("stuck"));
+    assert!(
+        screen(&app, 140, 12).contains("job 7 web:build: running, possibly stuck, quiet 12m05s"),
+        "{}",
+        screen(&app, 140, 12)
+    );
 }

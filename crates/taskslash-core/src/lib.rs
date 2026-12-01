@@ -36,6 +36,7 @@ pub mod sampler;
 mod scheduler;
 mod socket;
 mod store;
+mod stuck;
 
 pub use client::{
     Cancelled, Demand, Subscription, Whereabouts, cancel, events, history, keys, logs, recent, run,

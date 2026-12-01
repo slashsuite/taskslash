@@ -89,6 +89,14 @@ else in the directory) of jobs that ended over 7 days ago, then the oldest ended
 deleted. `TASKSLASH_LOG_DAYS` (days, fractions allowed) and `TASKSLASH_LOG_MIB` change the limits.
 The run's row keeps the path of a deleted log.
 
+**Possibly stuck.** A measured job whose log has not grown and that has used under 0.02 CPU threads
+for 10 minutes is marked `possibly stuck, quiet 12m00s` in `taskslash status`, `taskslash why <job>`
+and `taskslash top`, and `--json` carries `quiet_s` and `possibly_stuck`. The mark only reports:
+nothing kills, signals or deprioritises the job. `TASKSLASH_STUCK_MIN` (minutes, fractions allowed)
+changes the threshold for every kind, and `TASKSLASH_STUCK_MIN_TEST`, `_TYPECHECK`, `_BUILD`,
+`_BROWSER` and `_COMMAND` override it for one kind; the daemon reads them at start. An unmeasured
+job (the plain launch path) or one whose log is missing is never marked.
+
 **Reading a log.** `taskslash logs` prints one log to stdout, unchanged, after one line on stderr
 that says whose it is, so the log itself stays pipeable:
 

@@ -39,7 +39,9 @@ use taskslash_core::Cancelled;
 use taskslash_core::admission::ordinal;
 use taskslash_core::estimate::{Estimate, Source};
 use taskslash_core::procfs::{epoch_secs, local_time};
-use taskslash_core::protocol::{DaemonInfo, KeySummary, Run, Status, WaitingStatus, Was, worktree};
+use taskslash_core::protocol::{
+    DaemonInfo, KeySummary, Quiet, Run, Status, WaitingStatus, Was, worktree,
+};
 
 /// How long, read at a glance: `45s`, `1m05s` past a minute, `2h03m` past an hour.
 #[expect(
@@ -62,6 +64,26 @@ fn running_for(started_at: &str, now: SystemTime) -> String {
     epoch_secs(started_at)
         .and_then(|at| u64::try_from(at).ok())
         .map_or("-".to_owned(), |at| duration(now.saturating_sub(at) as f64))
+}
+
+/// What `taskslash why <job>` prints for a running job: `running`, and a second line when it is
+/// marked possibly stuck.
+pub fn running_text(quiet: &Quiet) -> String {
+    let mut out = "running\n".to_owned();
+    if quiet.possibly_stuck {
+        out.push_str(&format!(
+            "possibly stuck: no output and no CPU for {}",
+            duration(quiet.quiet_s.unwrap_or(0) as f64)
+        ));
+        if let (Some(after), Some(kind)) = (quiet.stuck_after_s, quiet.kind) {
+            out.push_str(&format!(
+                " (marked after {} for {kind} jobs)",
+                duration(after as f64)
+            ));
+        }
+        out.push('\n');
+    }
+    out
 }
 
 /// One line per waiting job, as `taskslash why` with no job prints it, or `nothing is waiting`.
@@ -161,13 +183,20 @@ pub fn status_text(status: &Status, now: SystemTime) -> String {
             .map_or("-".to_owned(), |t| format!("{t:.2}"));
         let mem = job.mem_mib.map_or("-".to_owned(), |m| m.to_string());
         out.push_str(&format!(
-            "job {}  {}  {}  {} ({}) {cpu} threads {mem} MiB\n",
+            "job {}  {}  {}  {} ({}) {cpu} threads {mem} MiB",
             job.job,
             running_for(&job.started_at, now),
             worktree(&job.submitter),
             job.key,
             job.class
         ));
+        if job.possibly_stuck {
+            out.push_str(&format!(
+                "  possibly stuck, quiet {}",
+                duration(job.quiet_s.unwrap_or(0) as f64)
+            ));
+        }
+        out.push('\n');
     }
     for w in &status.waiting {
         let class = match w.effective_class {
@@ -505,6 +534,8 @@ mod tests {
             mem_mib: Some(706),
             estimate: estimate(&[], Kind::Test),
             log_path: "/logs/3.log".into(),
+            quiet_s: None,
+            possibly_stuck: false,
         };
         let status = Status {
             daemon: None,
@@ -547,6 +578,71 @@ mod tests {
             cancel_text(&Cancelled::NotHeld(Some(JobEnded::NeverRan)), 12, 10).unwrap_err(),
             "job 12 is not waiting or running\n  job 12 ended without running (it left the queue, \
              or its client went before it started)\n  (taskslash status lists jobs)"
+        );
+    }
+
+    #[test]
+    fn a_possibly_stuck_job_says_so_on_its_status_line() {
+        let job = |quiet_s, possibly_stuck| JobStatus {
+            job: 3,
+            key: "shop/web:build".into(),
+            kind: Kind::Build,
+            class: Class::Normal,
+            submitter: "/home/me/dev/shop.wt-1".into(),
+            started_at: "2026-11-16T23:40:00.000Z".into(),
+            cpu_threads: Some(0.0),
+            mem_mib: Some(80),
+            estimate: estimate(&[], Kind::Build),
+            log_path: "/logs/3.log".into(),
+            quiet_s,
+            possibly_stuck,
+        };
+        let text = |job| {
+            status_text(
+                &Status {
+                    daemon: None,
+                    machine: machine(),
+                    jobs: vec![job],
+                    waiting: vec![],
+                },
+                midnight(),
+            )
+        };
+        let stuck = text(job(Some(720), true));
+        assert!(
+            stuck.lines().any(|l| l
+                == "job 3  20m00s  shop.wt-1  shop/web:build (normal) 0.00 threads 80 MiB  \
+                    possibly stuck, quiet 12m00s"),
+            "{stuck}"
+        );
+        let quiet = text(job(Some(300), false));
+        assert!(
+            quiet
+                .lines()
+                .any(|l| l
+                    == "job 3  20m00s  shop.wt-1  shop/web:build (normal) 0.00 threads 80 MiB"),
+            "{quiet}"
+        );
+    }
+
+    #[test]
+    fn why_says_a_running_job_is_possibly_stuck_and_after_how_long() {
+        assert_eq!(running_text(&Quiet::default()), "running\n");
+        let calm = Quiet {
+            kind: Some(Kind::Build),
+            quiet_s: Some(300),
+            possibly_stuck: false,
+            stuck_after_s: Some(600),
+        };
+        assert_eq!(running_text(&calm), "running\n");
+        let stuck = Quiet {
+            quiet_s: Some(720),
+            possibly_stuck: true,
+            ..calm
+        };
+        assert_eq!(
+            running_text(&stuck),
+            "running\npossibly stuck: no output and no CPU for 12m00s (marked after 10m00s for build jobs)\n"
         );
     }
 

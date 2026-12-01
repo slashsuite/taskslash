@@ -13,7 +13,7 @@ use crate::launch;
 use crate::phases::{self, Phases};
 use crate::protocol::{
     Class, ClientMessage, DaemonMessage, JobEnded, JobEvent, JobState, KeySummary, Kind, Launch,
-    Run, Status, Was, receive, send, submitted_from,
+    Quiet, Run, Status, Was, receive, send, submitted_from,
 };
 use std::env;
 use std::ffi::OsString;
@@ -428,7 +428,8 @@ pub fn status(socket: &Path) -> Result<Status, Error> {
 pub enum Whereabouts {
     /// Waiting, with its reason, the seconds it has waited and its place in line.
     Waiting(Reason, u64, usize),
-    Running,
+    /// Running, and how quiet it is.
+    Running(Quiet),
     /// Ended since the daemon started.
     Ended(JobEnded),
 }
@@ -450,8 +451,17 @@ pub fn why(socket: &Path, job: u64) -> Result<Whereabouts, Error> {
         )),
         DaemonMessage::Why {
             state: JobState::Running,
+            kind,
+            quiet_s,
+            possibly_stuck,
+            stuck_after_s,
             ..
-        } => Ok(Whereabouts::Running),
+        } => Ok(Whereabouts::Running(Quiet {
+            kind,
+            quiet_s,
+            possibly_stuck,
+            stuck_after_s,
+        })),
         DaemonMessage::Why {
             ended: Some(ended), ..
         } => Ok(Whereabouts::Ended(ended)),
