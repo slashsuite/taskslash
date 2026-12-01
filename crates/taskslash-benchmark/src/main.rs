@@ -26,8 +26,15 @@ fn main() -> ExitCode {
         );
         return ExitCode::from(2);
     };
+    let id = match random_id() {
+        Ok(id) => id,
+        Err(err) => {
+            eprintln!("taskslash benchmark: cannot read /dev/urandom: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     interrupt::catch();
-    let result = benchmark(&call, PathBuf::from(bin), &random_id());
+    let result = benchmark(&call, PathBuf::from(bin), &id);
     if let Some(signal) = interrupt::caught() {
         eprintln!("taskslash benchmark: interrupted");
         return ExitCode::from(u8::try_from(128 + signal).unwrap_or(1));
@@ -180,14 +187,8 @@ fn benchmark(call: &Call, bin: PathBuf, id: &str) -> Result<ExitCode, Stop> {
 }
 
 /// 8 hex digits from the kernel's random source, so two benchmarks never share a key.
-fn random_id() -> String {
+fn random_id() -> std::io::Result<String> {
     let mut bytes = [0u8; 4];
-    let read = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes));
-    if read.is_err() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.subsec_nanos());
-        bytes = (nanos ^ std::process::id().rotate_left(16)).to_le_bytes();
-    }
-    format!("{:08x}", u32::from_be_bytes(bytes))
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(format!("{:08x}", u32::from_be_bytes(bytes)))
 }

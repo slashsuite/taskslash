@@ -647,7 +647,7 @@ has and exits 1 with `machine never calm: <k> of <m> runs dropped`.
 
 The table gives each side's median and quartiles of wall time, CPU seconds and peak memory over its
 calm runs. The verdict is a two-sided Mann-Whitney U test on wall time: a difference is real when
-p < 0.05, and the percentage is the difference of the medians over the first side's median.
+p < 0.05 and the medians differ, and the percentage is the difference of the medians over the first side's median.
 
 ```text
 side  runs  dropped  wall s (q1..q3)       cpu s (q1..q3)        peak MiB (q1..q3)

@@ -42,6 +42,7 @@ pub struct Comparison {
     pub faster: String,
     /// The difference of the medians over `a`'s median, in percent; `None` when `a`'s is 0.
     pub by_pct: Option<f64>,
+    /// p is under 0.05 and the medians differ.
     pub real: bool,
 }
 
@@ -56,7 +57,7 @@ impl Comparison {
             p,
             faster: if median_b < median_a { b.0 } else { a.0 }.to_owned(),
             by_pct: (median_a > 0.0).then(|| (median_a - median_b).abs() / median_a * 100.0),
-            real: p < ALPHA,
+            real: p < ALPHA && median_a.total_cmp(&median_b).is_ne(),
         })
     }
 
@@ -198,6 +199,16 @@ fn round(value: f64, decimals: i32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equal_medians_are_never_a_real_difference() {
+        let a = [0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.3, 0.3, 0.3, 0.3];
+        let b = [0.2; 10];
+        let c = Comparison::of(("A", &a), ("B", &b)).unwrap();
+        assert!(c.p < 0.05, "{}", c.p);
+        assert!(!c.real, "{}", c.line());
+        assert_eq!(c.line(), "no real difference between A and B (p=0.034)");
+    }
 
     #[test]
     fn verdict_lines() {

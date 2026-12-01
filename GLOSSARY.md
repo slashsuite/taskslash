@@ -44,7 +44,7 @@ _Avoid_: gate (alone: the gate is the checks on a pull request)
 Machine use that no managed job accounts for.
 
 **Calm**:
-Of a run: measured, with the machine's CPU pressure during it known and below the pressure gate.
+Of a run: measured, with the machine's CPU pressure during it known and not over the pressure gate.
 _Avoid_: quiet, idle
 
 ## Benchmark

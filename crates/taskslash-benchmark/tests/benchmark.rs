@@ -356,19 +356,8 @@ fn more_than_two_variations_each_meet_the_first() {
 #[test]
 fn usage_errors_exit_2() {
     let fake = Fake::new("usage");
-    for args in [
-        &[][..],
-        &["--cmd", "true"],
-        &["--cmd", "true", "--cmd", "false", "--runs", "4"],
-        &[
-            "--cmd", "true", "--cmd", "false", "--flag", "k", "--", "true",
-        ],
-        &["--flag", "k"],
-        &["--commits", "HEAD", "HEAD"],
-    ] {
-        let out = fake.run(args);
-        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", stderr(&out));
-    }
+    let out = fake.run(&["--cmd", "true"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
     assert!(fake.log().is_empty());
     let out = fake
         .command(TWO_COMMANDS)

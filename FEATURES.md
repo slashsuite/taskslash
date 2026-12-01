@@ -1,6 +1,6 @@
 # TaskSlash features
 
-Checked against main at 2eacaf0 on 2026-12-01.
+Checked against main at 626a9a1 on 2026-12-01.
 
 ## Command line
 - `daemon-queue`: Run the daemon that holds the queue, decides when each submitted job starts and records each run; it runs until killed. How to reach it: `taskslash daemon`. Source: `crates/taskslash/src/main.rs:286`.
