@@ -38,7 +38,7 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     let n = sorted.len();
     // The rank is ceil(p * n / 100), at least 1, multiplied before the divide so a whole-number
     // rank (95 of 100) stays whole.
-    #[allow(
+    #[expect(
         clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
