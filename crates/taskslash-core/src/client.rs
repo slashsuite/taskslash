@@ -515,6 +515,7 @@ pub fn subscribe(socket: &Path) -> Result<Subscription, Error> {
 }
 
 /// A subscription to the daemon's job events, from [`subscribe`].
+#[derive(Debug)]
 pub struct Subscription {
     reader: BufReader<UnixStream>,
     socket: PathBuf,

@@ -159,7 +159,7 @@ fn a_target_that_matches_nothing_lists_what_exists() {
 
 #[test]
 fn no_moon_says_to_install_first() {
-    let base = std::env::temp_dir().join(format!("tks-nomoon-{}", std::process::id()));
+    let base = env::temp_dir().join(format!("tks-nomoon-{}", std::process::id()));
     fs::create_dir_all(&base).unwrap();
     let e = moon_binary_on(&base, Some(base.clone().into_os_string())).unwrap_err();
     assert!(!e.is_usage(), "{e}");
@@ -173,7 +173,7 @@ fn no_moon_says_to_install_first() {
 
 #[test]
 fn a_moon_target_resolves_to_its_key_only_inside_a_workspace() {
-    let base = std::env::temp_dir().join(format!("tks-tkey-{}", std::process::id()));
+    let base = env::temp_dir().join(format!("tks-tkey-{}", std::process::id()));
     let shop = base.join("shop");
     fs::create_dir_all(shop.join(".moon")).unwrap();
     fs::write(shop.join(WORKSPACE_FILE), "projects: {}\n").unwrap();
@@ -248,7 +248,7 @@ fn the_kind_comes_from_the_task_name() {
 
 #[test]
 fn the_root_and_the_repository_name() {
-    let base = std::env::temp_dir().join(format!("tks-moon-{}", std::process::id()));
+    let base = env::temp_dir().join(format!("tks-moon-{}", std::process::id()));
     let main = base.join("shop");
     let wt = base.join("shop.feature-x");
     fs::create_dir_all(main.join(".git/worktrees/shop.feature-x")).unwrap();
@@ -322,7 +322,7 @@ fn the_root_and_the_repository_name() {
 
 #[test]
 fn a_repos_moon_wrapper_runs_under_bun_in_place_of_moon() {
-    let base = std::env::temp_dir().join(format!("tks-wrap-{}", std::process::id()));
+    let base = env::temp_dir().join(format!("tks-wrap-{}", std::process::id()));
     let root = base.join("shop");
     let tools = base.join("tools");
     fs::create_dir_all(root.join("node_modules/.bin")).unwrap();

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 /// A fake machine for tests (`TASKSLASH_FAKE_MACHINE`): reads a `MachineSnapshot` as JSON from
 /// a file on every sample. A file that cannot be read or parsed keeps the last good snapshot.
+#[derive(Debug)]
 pub struct FileSampler {
     path: PathBuf,
     last: MachineSnapshot,

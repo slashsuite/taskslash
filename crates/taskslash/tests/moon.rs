@@ -209,7 +209,7 @@ fn a_cache_hit_is_recorded_as_cached_with_its_hash() {
         .scratch
         .taskslash(&["history", "fixture/b:test", "--json"]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
-    let history: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let history: Value = serde_json::from_slice(&out.stdout).unwrap();
     let runs = history["runs"].as_array().unwrap();
     assert_eq!(runs.len(), 2);
     assert_eq!(
@@ -264,7 +264,7 @@ fn each_targets_stdout_and_stderr_land_in_its_own_log() {
         let out = daemon
             .scratch
             .taskslash(&["history", &format!("fixture/{target}"), "--json"]);
-        let history: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let history: Value = serde_json::from_slice(&out.stdout).unwrap();
         let path = history["runs"][0]["log_path"].as_str().unwrap().to_owned();
         assert!(
             Path::new(&path).starts_with(daemon.scratch.dir.join("logs")),
