@@ -50,7 +50,7 @@ fn scope_args() -> impl Iterator<Item = &'static str> {
 /// `Plain` when `TASKSLASH_LAUNCH` is `plain` (so the plain path can be run where a user session
 /// exists), else what `probe` finds.
 pub fn choose() -> Launch {
-    match std::env::var("TASKSLASH_LAUNCH").as_deref() {
+    match env::var("TASKSLASH_LAUNCH").as_deref() {
         Ok("plain") => Launch::Plain,
         _ => probe(),
     }

@@ -87,9 +87,9 @@ function checkWorkflow(name: string, text: string): string[] {
 if (import.meta.main) {
   const files = Bun.argv.slice(2);
   const failures: string[] = [];
+  const texts = await Promise.all(files.map(async (f) => [f, await Bun.file(f).text()] as const));
   let named = 0;
-  for (const f of files) {
-    const text = await Bun.file(f).text();
+  for (const [f, text] of texts) {
     if (text.includes("proxmox")) named++;
     failures.push(...checkWorkflow(basename(f), text));
   }
