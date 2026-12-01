@@ -71,22 +71,22 @@ impl<'a> Connection<'a> {
         stream
             .set_read_timeout(Some(limit.max(Duration::from_millis(1))))
             .map_err(|e| self.lost(e))?;
-        let reply = match receive(&mut self.reader) {
+        let reply = receive(&mut self.reader);
+        self.reader
+            .get_ref()
+            .set_read_timeout(None)
+            .map_err(|e| self.lost(e))?;
+        match reply {
             Err(e)
                 if matches!(
                     e.kind(),
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 ) =>
             {
-                return Ok(None);
+                Ok(None)
             }
-            other => other,
-        };
-        self.reader
-            .get_ref()
-            .set_read_timeout(None)
-            .map_err(|e| self.lost(e))?;
-        self.reply(reply).map(Some)
+            reply => self.reply(reply).map(Some),
+        }
     }
 
     /// Reads the next message from the daemon.
@@ -239,7 +239,7 @@ pub(crate) fn run_job(
     // The never-run hint goes on the first waiting line only, and not when the caller gave a cost.
     let mut hint_due = job.demand.cpu.is_none() && job.demand.mem_mib.is_none();
     // With a timeout: the reason of the last `waiting` reply, said when it gives up.
-    let mut last_reason: Option<(Reason, Duration)> = None;
+    let mut last_reason: Option<Reason> = None;
     let (id, unit, launch, log, announce) = loop {
         match reply {
             DaemonMessage::Start {
@@ -278,7 +278,7 @@ pub(crate) fn run_job(
                     GiveUp::Now => {
                         return Err(Error::gave_up(format!("gave up waiting: {reason}")));
                     }
-                    GiveUp::After(limit) => last_reason = Some((reason, limit)),
+                    GiveUp::After(_) => last_reason = Some(reason),
                 }
             }
             DaemonMessage::Cancel { job: number, .. } => {
@@ -286,22 +286,23 @@ pub(crate) fn run_job(
             }
             other => return Err(Error::new(format!("unexpected reply {other:?}"))),
         }
-        reply = match &last_reason {
-            None => daemon.next()?,
-            Some((reason, limit)) => {
+        reply = match (job.give_up, &last_reason) {
+            (GiveUp::After(limit), Some(reason)) => {
                 let left = limit.saturating_sub(submitted.elapsed());
-                match (!left.is_zero()).then(|| daemon.next_within(left)) {
-                    Some(Ok(Some(reply))) => reply,
-                    Some(Err(e)) => return Err(e),
-                    // Dropping the connection takes the job off the daemon's queue.
-                    None | Some(Ok(None)) => {
-                        return Err(Error::gave_up(format!(
-                            "gave up waiting after {}s: {reason}",
-                            limit.as_secs()
-                        )));
-                    }
-                }
+                let next = if left.is_zero() {
+                    None
+                } else {
+                    daemon.next_within(left)?
+                };
+                // Dropping the connection takes the job off the daemon's queue.
+                next.ok_or_else(|| {
+                    Error::gave_up(format!(
+                        "gave up waiting after {}s: {reason}",
+                        limit.as_secs()
+                    ))
+                })?
             }
+            _ => daemon.next()?,
         };
     };
     phases::mark(phases, "admit");

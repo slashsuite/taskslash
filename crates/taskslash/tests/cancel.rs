@@ -424,7 +424,7 @@ fn timeout_admitted_before_its_deadline_runs_the_command() {
 }
 
 #[test]
-fn no_wait_and_timeout_together_are_a_usage_error() {
+fn no_wait_with_a_timeout_or_a_zero_timeout_is_a_usage_error() {
     let daemon = Daemon::start("give-up-usage");
     for flags in [&["--no-wait", "--timeout", "1"][..], &["--timeout", "0"]] {
         let mut args = vec!["run"];
