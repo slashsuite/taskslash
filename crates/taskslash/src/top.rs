@@ -432,7 +432,8 @@ impl App {
     /// The event stream was lost and is followed again: the daemon went away, and one that
     /// started again numbers its jobs from 1. So a finished job is kept by its run id, one with no
     /// run is dropped, what was remembered for the old numbers is dropped, and so is the notice
-    /// that said the stream was lost.
+    /// that said the stream was lost. A pending cancel confirmation is dropped too, so a second
+    /// `c` cannot cancel a new job that reused the old number.
     pub fn resubscribed(&mut self) {
         self.recent.retain_mut(|r| match r.run {
             Some(run) => {
@@ -442,6 +443,7 @@ impl App {
             None => false,
         });
         self.known.clear();
+        self.confirm_cancel = None;
         self.notice = None;
         self.keep_selection();
     }
