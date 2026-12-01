@@ -96,6 +96,66 @@ impl Fake {
         self.command(args).output().unwrap()
     }
 
+    /// The fixed environment `run_clean_env` gives the benchmark: only what the fake needs.
+    fn clean_env(&self) -> Vec<(String, String)> {
+        let path = std::env::var("PATH").unwrap_or_default();
+        let mut env = vec![
+            (
+                "FAKE_DIR".to_owned(),
+                self.dir.to_string_lossy().into_owned(),
+            ),
+            ("HOME".to_owned(), self.dir.to_string_lossy().into_owned()),
+            ("PATH".to_owned(), path),
+            (
+                "TASKSLASH_BIN".to_owned(),
+                self.dir.join("taskslash").to_string_lossy().into_owned(),
+            ),
+            (
+                "TMPDIR".to_owned(),
+                self.dir.join("tmp").to_string_lossy().into_owned(),
+            ),
+        ];
+        env.sort();
+        env
+    }
+
+    /// `run` with the parent environment cleared down to `clean_env`.
+    fn run_clean_env(&self, args: &[&str]) -> Output {
+        let mut command = self.command(args);
+        command.env_clear().envs(self.clean_env());
+        command.output().unwrap()
+    }
+
+    /// `run`, but a benchmark still going after `CAP_DEADLINE` is killed and fails the test
+    /// instead of hanging it. Output goes to files here, so no pipe can fill and block it.
+    fn run_bounded(&self, args: &[&str]) -> Output {
+        const CAP_DEADLINE: Duration = Duration::from_secs(30);
+        let (out_path, err_path) = (self.dir.join("bounded-out"), self.dir.join("bounded-err"));
+        let mut child = self
+            .command(args)
+            .stdout(fs::File::create(&out_path).unwrap())
+            .stderr(fs::File::create(&err_path).unwrap())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + CAP_DEADLINE;
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("benchmark did not stop at the round cap");
+            }
+            thread::sleep(Duration::from_millis(50));
+        };
+        Output {
+            status,
+            stdout: fs::read(&out_path).unwrap(),
+            stderr: fs::read(&err_path).unwrap(),
+        }
+    }
+
     /// Each run's key, kind and directory, in the order the fake saw them.
     fn log(&self) -> Vec<(String, String, String)> {
         fs::read_to_string(self.dir.join("log"))
@@ -118,15 +178,19 @@ impl Fake {
             .collect()
     }
 
-    /// The environment run `run` got, less the variables that name this directory.
-    fn env_of(&self, run: usize) -> Vec<String> {
-        let own = self.dir.to_string_lossy().into_owned();
-        fs::read_to_string(self.dir.join(format!("env-{run}")))
+    /// The whole environment run `run` got, less the names the fake's shell adds itself.
+    fn child_env(&self, run: usize) -> Vec<String> {
+        let mut env: Vec<String> = fs::read_to_string(self.dir.join(format!("env-{run}")))
             .unwrap()
             .lines()
-            .filter(|line| !line.contains(&own))
+            .filter(|line| {
+                let name = line.split('=').next().unwrap_or_default();
+                !["PWD", "OLDPWD", "SHLVL", "_"].contains(&name)
+            })
             .map(str::to_owned)
-            .collect()
+            .collect();
+        env.sort();
+        env
     }
 
     /// What is left in the benchmark's `TMPDIR`.
@@ -224,10 +288,36 @@ fn a_busy_or_unsampled_run_is_dropped_and_its_side_runs_again() {
 }
 
 #[test]
+fn a_run_at_exactly_the_calm_threshold_counts_and_one_just_above_is_dropped() {
+    let fake = Fake::new("boundary");
+    fake.set("default-0", &row(200, "40.0"));
+    fake.set("default-1", &row(200, "2.5"));
+    let calm = row(200, "40.0");
+    let above = row(200, "40.1");
+    let ok = row(200, "2.5");
+    // Warm-ups, then B's first two measured runs sit just above the threshold.
+    fake.set(
+        "rows",
+        &[&calm, &ok, &calm, &above, &calm, &above]
+            .map(String::as_str)
+            .join("\n"),
+    );
+    let mut args = TWO_COMMANDS.to_vec();
+    args.push("--json");
+    let out = fake.run(&args);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let report = json(&out);
+    assert_eq!(report["sides"][0]["runs"], 5);
+    assert_eq!(report["sides"][0]["dropped"], 0);
+    assert_eq!(report["sides"][1]["runs"], 5);
+    assert_eq!(report["sides"][1]["dropped"], 2);
+}
+
+#[test]
 fn a_machine_that_is_never_calm_stops_at_the_round_cap() {
     let fake = Fake::new("cap");
     fake.set("default", &row(200, "90.0"));
-    let out = fake.run(TWO_COMMANDS);
+    let out = fake.run_bounded(TWO_COMMANDS);
     assert_eq!(out.status.code(), Some(1));
     // Two warm-ups, then 4 * 5 rounds of two runs.
     assert_eq!(fake.sides().len(), 2 + 40);
@@ -300,10 +390,8 @@ fn every_call_records_under_keys_of_its_own() {
 
 #[test]
 fn a_flag_side_adds_only_its_toggleslash_variable() {
-    let plain = Fake::new("env-plain");
-    assert_eq!(plain.run(TWO_COMMANDS).status.code(), Some(0));
     let fake = Fake::new("env-flag");
-    let out = fake.run(&[
+    let out = fake.run_clean_env(&[
         "--flag",
         "bench-demo.x",
         "--variations",
@@ -315,13 +403,15 @@ fn a_flag_side_adds_only_its_toggleslash_variable() {
         "true",
     ]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-    let base = plain.env_of(1);
     for (run, value) in [(1, r#""on""#), (2, r#"{"n":1}"#)] {
-        let env = fake.env_of(run);
-        let added: Vec<&String> = env.iter().filter(|line| !base.contains(line)).collect();
-        let gone: Vec<&String> = base.iter().filter(|line| !env.contains(line)).collect();
-        assert_eq!(added, [&format!("TGL_FLAG_BENCH_DEMO_X={value}")]);
-        assert!(gone.is_empty(), "{gone:?}");
+        let mut expected: Vec<String> = fake
+            .clean_env()
+            .into_iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect();
+        expected.push(format!("TGL_FLAG_BENCH_DEMO_X={value}"));
+        expected.sort();
+        assert_eq!(fake.child_env(run), expected);
     }
     let report = json(&out);
     assert_eq!(report["sides"][0]["label"], r#""on""#);
