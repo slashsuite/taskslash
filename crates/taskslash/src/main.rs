@@ -6,7 +6,8 @@
 //! running, as `run` does; `events` exits 0 when the daemon hangs up. With no daemon,
 //! `taskslash history` and `taskslash logs` read the database directly, and exit 1 only when there
 //! is none (or, for `logs <job>`, always: job numbers are the daemon's). `taskslash top` exits 1
-//! when no daemon is running and 2 when stdout is not a terminal. Bare `taskslash` prints the help
+//! when no daemon is running and 2 when stdout is not a terminal. `taskslash web` runs until killed,
+//! and exits 2 without an address to listen on, 1 when it cannot listen. Bare `taskslash` prints the help
 //! and exits 0.
 //! `taskslash moon` exits 1 when any target did not pass. `taskslash cancel` exits 1 when the job is
 //! neither waiting nor running. `taskslash logs` exits 1 when the log it
@@ -28,6 +29,7 @@ use text::{cancel_text, estimate_text, keys_text, status_text, table, waiting_te
 
 mod text;
 mod top;
+mod web;
 
 /// Admission control for builds and tests on this machine.
 #[derive(Parser)]
@@ -53,6 +55,8 @@ Environment:
   TASKSLASH_LOGS         the directory of job logs [default: logs beside the database]
   TASKSLASH_CLASS        the class of run and moon without --class [default: normal]
   TASKSLASH_PHASES       1: run says on stderr how long each phase of its start took
+  TASKSLASH_WEB_LISTEN   the address web listens on, without --listen
+  TASKSLASH_WEB_TOKEN    the token web asks for [default: 32 random bytes, new at each start]
 Read by the daemon:
   TASKSLASH_LOG_DAYS     days a log is kept after its job ends [default: 7]
   TASKSLASH_LOG_MIB      MiB of logs kept, oldest deleted first [default: 1024]
@@ -286,6 +290,33 @@ enum Commands {
     /// itself (the reply is `{"type":"subscribed","protocol":1}`, then the event lines). Exits 0
     /// when the daemon hangs up, 1 when no daemon is running.
     Events,
+    /// Serve the job list, the machine and a job's live output to a browser on the LAN, read-only.
+    ///
+    /// The same view as `top`, for a phone or a tablet: a strip of the machine's CPU, memory and
+    /// pressure; the running jobs, the waiting ones with their reason and the newest finished runs;
+    /// and the selected job's output, followed as it grows. It is a client of the daemon, like
+    /// `top`: it starts without one (saying so once on stderr), and the page says the daemon is not
+    /// running and tries again until it answers. Nothing on the page writes: there is no cancel.
+    ///
+    /// Every request needs the token. It is `TASKSLASH_WEB_TOKEN` when set (at least 16 letters,
+    /// digits, - or _; set it for a stable URL), else 32 random bytes as hex, new at each start.
+    /// The address to open, token included, is printed once on stderr:
+    /// `http://<address>/?token=<token>`. The page keeps the token in a cookie after that first
+    /// load; a request without it gets 401. Logs can hold secrets, so give the URL only to devices
+    /// you trust, and bind to the LAN address, not 0.0.0.0, on a machine with other networks.
+    ///
+    /// To keep it running, give it a systemd user unit, `~/.config/systemd/user/taskslash-web.service`,
+    /// with `ExecStart=%h/.cargo/bin/taskslash web --listen <address>`, `Restart=on-failure` and
+    /// `EnvironmentFile=%h/.config/taskslash/web.env` holding `TASKSLASH_WEB_TOKEN=<token>`, then
+    /// `systemctl --user enable --now taskslash-web`; the README's "Web view" has the whole file.
+    ///
+    /// Runs until killed. Exits 2 when there is no address to listen on, 1 when it cannot listen.
+    Web {
+        /// The address to listen on, `<host>:<port>` (`192.168.0.10:8420`); port 0 picks a free
+        /// one. Default: `TASKSLASH_WEB_LISTEN`. Required: there is no default port.
+        #[arg(long, value_name = "HOST:PORT")]
+        listen: Option<String>,
+    },
     /// List the plugins on PATH: every executable named `taskslash-<name>`.
     ///
     /// `taskslash <name> [args...]` runs the first `taskslash-<name>` on PATH in place of taskslash,
@@ -512,6 +543,7 @@ fn dispatch(command: Commands) -> Result<i32, Error> {
             Ok(0)
         }
         Commands::Top => top::run(&socket()?),
+        Commands::Web { listen } => web::run(&socket()?, listen),
         Commands::Events => {
             // A person at a terminal sees nothing until a job event happens; this says it is
             // connected. A tool reading stdout, or with stderr redirected, gets only the events.
