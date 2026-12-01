@@ -606,6 +606,63 @@ never waits for one: an event that does not fit is dropped for that listener, an
 does get is preceded by one `dropped` with how many it missed (its `seq` is the last missed one's).
 A listener whose connection fails is removed.
 
+#### Benchmark
+
+`taskslash benchmark` is a command plugin this repo ships (`crates/taskslash-benchmark`). It
+compares commands, commits or a ToggleSlash flag's variations on wall time, runs each one through
+`taskslash run` so the daemon measures it, and counts only the runs taken while the machine was
+calm. It reaches TaskSlash only through `$TASKSLASH_BIN` (`run` and `history --json`), so it needs
+the daemon and a systemd user session: an unmeasured run stops it.
+
+```bash
+cargo install --locked --path crates/taskslash-benchmark      # puts taskslash-benchmark on PATH
+taskslash benchmark --cmd 'sleep 0.2' --cmd 'sleep 0.3'
+taskslash benchmark --commits main HEAD --build 'cargo build --release' -- target/release/app
+taskslash benchmark --flag new-parser --variations '"a","b","c"' -- bun test
+```
+
+Each call takes exactly one of three forms (anything else is a usage error, exit 2):
+
+| Form | Sides | Labels |
+| --- | --- | --- |
+| `--cmd A --cmd B` | the two commands, each run through `sh -c` | `A` and `B` |
+| `--commits <rev> <rev> [--build <cmd>] -- <command>` | the command in a detached worktree of each commit, under `$TMPDIR/benchmark-<id>` | the revs |
+| `--flag <key> [--variations <json>,<json>,...] -- <command>` | the command with `TGL_FLAG_<KEY>` set to each JSON value (`true,false` by default) | the values |
+
+`--build` runs once in each worktree, through `taskslash run --kind build`, before anything is
+measured; a build that fails stops the benchmark (exit 1) and names the rev and its exit code. The
+worktrees are removed however the benchmark ends, Ctrl-C included. A flag side adds that one
+variable and nothing else: the key uppercased, every character outside A to Z and 0 to 9 written
+as `_` (`bench-demo` is `TGL_FLAG_BENCH_DEMO`). With more than two variations, each is compared
+with the first.
+
+Every side gets one warm-up run, which is thrown away. Then the sides take turns, one run each per
+round, until each has `--runs` calm runs (10 by default, at least 5). A run is calm when the daemon
+measured it and the machine's CPU `some avg10` pressure is known for it and at most 40, the line
+the daemon's own estimates use. A run that is not calm is dropped and its side runs again in the
+next round. The daemon samples the machine once a second, so a run much shorter than that often
+has no sample inside it and is dropped: expect more rounds for sub-second commands. After 4 times
+`--runs` rounds the benchmark stops; if a side then has fewer than 5 calm runs it prints what it
+has and exits 1 with `machine never calm: <k> of <m> runs dropped`.
+
+The table gives each side's median and quartiles of wall time, CPU seconds and peak memory over its
+calm runs. The verdict is a two-sided Mann-Whitney U test on wall time: a difference is real when
+p < 0.05, and the percentage is the difference of the medians over the first side's median.
+
+```text
+side  runs  dropped  wall s (q1..q3)       cpu s (q1..q3)        peak MiB (q1..q3)
+A       10       26  0.216 (0.215..0.220)  0.002 (0.002..0.002)  0.7 (0.7..1.0)
+B       10       28  0.317 (0.315..0.322)  0.002 (0.002..0.002)  1.0 (0.7..1.0)
+
+B is slower than A by 46.4% (p<0.001)
+```
+
+Progress goes to stderr. `--json` prints one object in place of the table:
+`{"sides":[{"label","runs","dropped","wall_s":{"median","q1","q3"},"cpu_s":{...},"peak_mib":{...}}],"comparisons":[{"a","b","p","faster","by_pct","real"}]}`.
+It exits 0 when it finished (whatever the verdict), 1 when a run failed, was not measured or the
+machine was never calm (a failed run names its side, its exit code and the `taskslash logs --run`
+to read), 2 on a usage error, and 128+N when signal N stopped it.
+
 ### Install the daemon as a systemd user unit
 
 ```bash
@@ -625,6 +682,7 @@ The same command also upgrades: rerun it after pulling a new `main`, and a job r
 | `crates/taskslash-core` | the engine, a Rust library |
 | `crates/taskslash` | the `taskslash` command (the Rust binary) |
 | `crates/taskslash-floor` | a bare pass-through and a start benchmark, the floor TaskSlash's own overhead is read against |
+| `crates/taskslash-benchmark` | the `taskslash benchmark` command plugin |
 | `scripts` | the repo checks, and `record-machine.ts`, which records a proof run |
 
 ## Develop
