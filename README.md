@@ -70,10 +70,11 @@ the whole output is still there afterwards: `taskslash logs --last 'bun run'`.
   you type reaches it. Your terminal is put back as it was when the command ends.
 - **Otherwise** (a pipe, a file, a background run), stdout and stderr stay separate: each goes to
   your matching stream and into the log, so `> out 2> err` still splits them. Your terminal stays
-  with your side of the pipe, so `taskslash run -- git log | less` pages. A command that reads the
-  keyboard or asks for a password gets the terminal when it asks, and a pager in the same pipeline
-  then waits until the command ends. Run under `timeout`, which hides the asking, a command does not
-  get the keyboard. A run in the background never takes the terminal.
+  with your side of the pipe, so `taskslash run -- git log | less` pages. With your terminal on
+  stdin, a command that reads the keyboard or asks for a password gets the terminal when it asks,
+  and a pager in the same pipeline then waits until the command ends. Run under `timeout`, which
+  hides the asking, a command does not get the keyboard. A run in the background never takes the
+  terminal.
 - **Signals.** The command runs in a process group of its own. SIGINT, SIGTERM and SIGHUP sent to
   `taskslash run` (Ctrl-C included) are passed on to that group, so the command ends the way it
   would have without TaskSlash, and the exit code is still its own. With stdout piped, Ctrl-Z and

@@ -452,7 +452,9 @@ fn ctrl_z_stops_the_command_and_fg_continues_it() {
 fn a_run_whose_terminal_closes_without_a_sighup_ends_with_its_command() {
     for to in ["| cat", ""] {
         let mut shell = Shell::start();
-        shell.enter(&format!("ts sh -c 'echo $$ >pid; until [ -e go ]; do sleep 0.05; done; echo end' {to} & echo $! >client"));
+        shell.enter(&format!(
+            "ts sh -c 'echo $$ >pid; until [ -e go ]; do sleep 0.05; done; echo end' {to} &"
+        ));
         let pid = shell.pid();
         shell.see(PROMPT);
         // Killed, the shell hangs up the terminal and sends its background job nothing.
