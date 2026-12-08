@@ -1,6 +1,6 @@
 # TaskSlash facts
 
-Checked against main at 626a9a1 on 2026-12-01.
+Checked against main at 1968848 on 2026-12-08.
 
 ## What it is
 TaskSlash stops builds and tests that start at the same time from overloading one computer: each one waits in a queue until your computer has capacity for it. It is early (alpha), version 0.1.0; `taskslash --version` also names the commit it was built from.
@@ -25,12 +25,13 @@ TaskSlash stops builds and tests that start at the same time from overloading on
 - `events`: `taskslash events` prints one JSON line per job queued, started and finished, for other tools to follow.
 - `web-view`: `taskslash web --listen <address>` shows the machine, the running, waiting and finished jobs and a job's live output in a browser on your network, read-only, behind a token printed in the URL to open.
 - `command-plugins`: A program named `taskslash-<name>` on `PATH` runs as `taskslash <name>` unless `<name>` is a built-in command, and `taskslash plugins` lists them.
+- `filter-plugins`: With `TASKSLASH_FILTER=<name>` set, `taskslash run` and `taskslash moon` pass a job's output through the program `taskslash-filter-<name>` before it reaches the log or your terminal; when the filter fails, the rest of that output is withheld, never shown raw.
+- `redactor`: `TASKSLASH_FILTER=redact` replaces the secrets in a job's output with `[redacted]`: the values of environment variables named like a secret (ending in TOKEN, PASSWORD, KEY and the like) and of the ones you list. It is a plugin you install from the repo with cargo, and it does not cover the command line itself, files a tool writes (moon's own cache), or a secret that is not in the environment.
 - `benchmark`: `taskslash benchmark` compares two commands, two commits or a flag's variations on wall time, counting only the runs taken while your computer was calm, and says whether the difference is real; it is a plugin you install from the repo with cargo.
 - `desktop-proof`: On one desktop, three gates and two browser runs started together stayed under the pressure lines through TaskSlash, and the whole load finished sooner than without it, though each browser run took longer (docs/proof/phase-1.md).
 - `no-release`: There is no release you can install yet: you build it from source with cargo.
 
 ## Planned
-- `filter-plugins`: Filter plugins that rewrite a job's output on its way to the log and the terminal, such as secret redaction.
 - `machine-pool`: Scheduling across a pool of machines.
 - `ci-runners`: Scheduling for CI.
 

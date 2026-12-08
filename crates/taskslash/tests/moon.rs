@@ -12,6 +12,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod common;
+#[path = "common/filter.rs"]
+mod filter;
 #[path = "moon/fixture.rs"]
 mod fixture;
 
@@ -224,6 +226,52 @@ fn a_cache_hit_is_recorded_as_cached_with_its_hash() {
         "the same inputs, the same hash"
     );
     assert_eq!(runs[0]["kind"], "test");
+}
+
+/// `taskslash moon b:test` through the filter `name` in `dir`, its output and its newest log.
+fn filtered(scratch: &Scratch, name: &str, dir: &Path) -> (Output, Value, String) {
+    let out = scratch
+        .command(BIN, &["moon", "b:test"])
+        .env("TASKSLASH_FILTER", name)
+        .env("PATH", filter::path(dir))
+        .env("FIXTURE_TOKEN", "b-test-out")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let history = scratch.taskslash(&["history", "fixture/b:test", "--json"]);
+    let history: Value = serde_json::from_slice(&history.stdout).unwrap();
+    let run = history["runs"][0].clone();
+    let log = fs::read_to_string(run["log_path"].as_str().unwrap()).unwrap();
+    (out, run, log)
+}
+
+#[test]
+fn a_filter_that_drops_every_line_cannot_hide_a_cache_hit() {
+    let daemon = Scratch::new().daemon();
+    let scratch = &daemon.scratch;
+    filter::script(&scratch.dir, "drop", "#!/bin/sh\nexec cat >/dev/null");
+    let (_, first, _) = filtered(scratch, "drop", &scratch.dir);
+    let (out, second, log) = filtered(scratch, "drop", &scratch.dir);
+    assert_eq!(
+        (first["cached"].as_bool(), second["cached"].as_bool()),
+        (Some(false), Some(true))
+    );
+    // Only the summary is left.
+    let shown = String::from_utf8_lossy(&out.stdout);
+    assert!(shown.starts_with("\nb:test pass "), "{shown:?}");
+    assert!(shown.ends_with(" cached [fixture/b:test]\n"), "{shown:?}");
+    assert_eq!(log, "");
+}
+
+#[test]
+fn the_redactor_keeps_a_secret_from_a_targets_log_and_the_caller() {
+    let daemon = Scratch::new().daemon();
+    let (out, _, log) = filtered(&daemon.scratch, "redact", filter::redactor());
+    let seen = String::from_utf8_lossy(&out.stdout);
+    for text in [&*seen, &log] {
+        assert!(text.contains("[redacted]"), "{text}");
+        assert!(!text.contains("b-test-out"), "{text}");
+    }
 }
 
 #[test]

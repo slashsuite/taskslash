@@ -54,6 +54,7 @@ Environment:
                          ~/.local/state/taskslash/taskslash.db]
   TASKSLASH_LOGS         the directory of job logs [default: logs beside the database]
   TASKSLASH_CLASS        the class of run and moon without --class [default: normal]
+  TASKSLASH_FILTER       x: run and moon pass job output through the plugin taskslash-filter-x
   TASKSLASH_PHASES       1: run says on stderr how long each phase of its start took
   TASKSLASH_WEB_LISTEN   the address web listens on, without --listen
   TASKSLASH_WEB_TOKEN    the token web asks for [default: 32 random bytes, new at each start]

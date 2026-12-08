@@ -9,6 +9,7 @@ use crate::Error;
 use crate::admission::{Reason, Waiting, waiting_line};
 use crate::capture::{self, Stop};
 use crate::estimate::Estimate;
+use crate::filter::Filter;
 use crate::launch;
 use crate::phases::{self, Phases};
 use crate::protocol::{
@@ -161,6 +162,7 @@ pub fn run(
     give_up: GiveUp,
     argv: &[OsString],
 ) -> Result<i32, Error> {
+    let filter = Filter::from_env()?;
     let cwd = env::current_dir()
         .map_err(|e| Error::new(format!("cannot read the current directory: {e}")))?;
     let job = Job {
@@ -175,7 +177,8 @@ pub fn run(
     };
     let phases = Phases::from_env();
     let ran = run_job(socket, &job, phases.as_ref(), |command, log, stop| {
-        capture::run(command, log, stop, phases.as_ref()).map(|status| (status, Report::default()))
+        capture::run(command, log, stop, phases.as_ref(), filter.as_ref())
+            .map(|status| (status, Report::default()))
     })
     .map(|(code, _)| code);
     if let Some(phases) = &phases {

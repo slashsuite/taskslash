@@ -47,6 +47,10 @@ Machine use that no managed job accounts for.
 Of a run: measured, with the machine's CPU pressure during it known and not over the pressure gate.
 _Avoid_: quiet, idle
 
+**Filter**:
+A plugin that rewrites a job's output before it reaches the log or the caller.
+_Avoid_: hook, middleware
+
 ## Benchmark
 
 **Benchmark**:

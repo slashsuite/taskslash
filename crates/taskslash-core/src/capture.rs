@@ -8,6 +8,7 @@
 //! terminal is put back as it was when the command ends, and when it is stopped (Ctrl-Z, on the
 //! pipe path: on a pseudo-terminal the command's group is orphaned, so the kernel drops its stop).
 
+use crate::filter::{self, Filter};
 use crate::phases::{self, Phases};
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -23,7 +24,7 @@ use std::thread;
 use std::time::Duration;
 
 /// How long the copy loop waits for more output once the command has exited, and its poll period.
-const DRAIN: Duration = Duration::from_millis(100);
+pub(crate) const DRAIN: Duration = Duration::from_millis(100);
 /// The signals the client forwards to the command's process group.
 const FORWARDED: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
 
@@ -107,14 +108,7 @@ pub(crate) fn pump(
                 Ok(0) => false,
                 Ok(n) => {
                     let chunk = &buf[..n];
-                    if let Some(file) = log.as_mut()
-                        && let Err(e) = file.write_all(chunk)
-                    {
-                        // A full disk loses the rest of the log, never the caller's copy or the
-                        // job; said once, so a short log is not taken for the whole output.
-                        eprintln!("taskslash: warning: the log stops here: {e}");
-                        log = None;
-                    }
+                    write_log(&mut log, chunk);
                     deliver(i, chunk)
                 }
                 // EIO is a terminal's end, once the command and everything it started are gone.
@@ -127,6 +121,17 @@ pub(crate) fn pump(
                 open[i] = None;
             }
         }
+    }
+}
+
+/// Appends `chunk` to the log. A full disk loses the rest of the log, never the caller's copy or the
+/// job; said once, so a short log is not taken for the whole output.
+pub(crate) fn write_log(log: &mut Option<&mut File>, chunk: &[u8]) {
+    if let Some(file) = log
+        && let Err(e) = file.write_all(chunk)
+    {
+        eprintln!("taskslash: warning: the log stops here: {e}");
+        *log = None;
     }
 }
 
@@ -184,6 +189,20 @@ fn held_signals() -> libc::sigset_t {
         libc::sigaddset(&raw mut set, libc::SIGWINCH);
         libc::sigaddset(&raw mut set, libc::SIGTTOU);
         set
+    }
+}
+
+/// Unblocks every signal: a child would else inherit the client's held ones. Async-signal-safe, for
+/// a `pre_exec`.
+pub(crate) fn clear_signal_mask() -> io::Result<()> {
+    // SAFETY: sigemptyset fills a local set; the old mask is not wanted.
+    unsafe {
+        let mut none = std::mem::zeroed::<libc::sigset_t>();
+        libc::sigemptyset(&raw mut none);
+        errno(
+            libc::pthread_sigmask(libc::SIG_SETMASK, &raw const none, std::ptr::null_mut()),
+            (),
+        )
     }
 }
 
@@ -594,13 +613,14 @@ impl Drop for Caller {
 }
 
 /// Runs `command` to its end with its output copied to the caller and into `log`, forwarding
-/// signals to it and restoring the caller's terminal after; `stop` cancels it. Returns how it ended;
-/// an `Err` means it never started. `phases` gets `launch`, `command` and `drain`.
+/// signals to it and restoring the caller's terminal after; `stop` cancels it. With a `filter`, each
+/// output goes through one first. Returns how it ended; an `Err` means it never started. `phases` gets `launch`, `command` and `drain`.
 pub(crate) fn run(
     mut command: Command,
     mut log: Option<File>,
     stop: &Arc<Stop>,
     phases: Option<&Phases>,
+    filter: Option<&Filter>,
 ) -> io::Result<ExitStatus> {
     let pty = is_tty(libc::STDOUT_FILENO);
     let stdin_tty = is_tty(libc::STDIN_FILENO);
@@ -644,14 +664,16 @@ pub(crate) fn run(
                     libc::tcsetpgrp(libc::STDIN_FILENO, libc::getpid());
                 }
             }
-            let mut none = std::mem::zeroed::<libc::sigset_t>();
-            libc::sigemptyset(&raw mut none);
-            errno(
-                libc::pthread_sigmask(libc::SIG_SETMASK, &raw const none, std::ptr::null_mut()),
-                (),
-            )
+            clear_signal_mask()
         });
     }
+    // One per output: a terminal's stdout and stderr are one unless stderr goes elsewhere.
+    let outputs = if pty && is_tty(libc::STDERR_FILENO) {
+        1
+    } else {
+        2
+    };
+    let filters = filter.map(|filter| filter.start(outputs)).transpose()?;
     // The stdin copy writes to a master of its own, which outlives the copy loop's.
     let to_master = master.as_ref().map(OwnedFd::try_clone).transpose()?;
     let forwarder = Forwarder::start(master.as_ref().map(OwnedFd::try_clone).transpose()?);
@@ -692,9 +714,16 @@ pub(crate) fn run(
         let log = log.as_mut();
         let sinks = &sinks;
         let pumping = scope.spawn(move || {
-            pump(sources, log, done, |i, chunk| {
-                write_fd(sinks[i], chunk).is_ok()
+            let deliver = |i: usize, chunk: &[u8]| write_fd(sinks[i], chunk).is_ok();
+            let Some(filters) = filters else {
+                return pump(sources, log, done, deliver);
+            };
+            let streams = sources.into_iter().zip(filters).enumerate();
+            let streams = streams.map(|(i, (source, filter))| {
+                let newline = if pty && i == 0 { "\r\n" } else { "\n" };
+                filter::Stream::new(source, filter, newline)
             });
+            filter::pump(streams.collect(), log, done, |_, _| {}, deliver);
         });
         let status = wait(pid, &caller);
         phases::mark(phases, "command");

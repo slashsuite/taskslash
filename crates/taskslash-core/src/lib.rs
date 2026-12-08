@@ -22,6 +22,7 @@ mod capture;
 mod client;
 mod daemon;
 pub mod estimate;
+mod filter;
 mod launch;
 mod logs;
 mod measure;
