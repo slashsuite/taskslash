@@ -5,7 +5,7 @@ rule and the invariants. Keep it accurate.
 
 ## The gate
 
-A moon workspace (moon 2.6.5, pinned in the root `package.json`) on Bun workspaces.
+A moon workspace (moon 2.6.8, pinned in the root `package.json`) on Bun workspaces.
 `.moon/workspace.yml` lists the projects, `.moon/tasks/*.yml` holds what they inherit (shared inputs,
 the Vitest `test` task for the projects tagged `ts`, and the cargo tasks for the ones tagged `rust`),
 and each project has a `moon.yml`. There is no toolchain file: every task runs on the system
