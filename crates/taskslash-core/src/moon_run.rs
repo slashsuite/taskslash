@@ -339,11 +339,13 @@ fn exec(
                     streams.collect(),
                     log,
                     done,
+                    stop,
                     |i, chunk| looked.add(i, chunk, &mut look),
                     |i, chunk| {
                         shown.add(i, chunk, show);
                         true
                     },
+                    |_| false,
                 );
                 looked.end(look);
                 shown.end(show);

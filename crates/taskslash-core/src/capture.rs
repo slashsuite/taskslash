@@ -19,6 +19,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
@@ -163,6 +164,18 @@ fn write_fd(fd: RawFd, mut bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether nothing reads what is written to `fd` any more, found without writing.
+fn unread(fd: RawFd) -> bool {
+    let mut sink = libc::pollfd {
+        fd,
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd; a zero wait returns at once. Only POLLERR, POLLHUP and POLLNVAL are
+    // told when nothing is asked.
+    unsafe { libc::poll(&raw mut sink, 1, 0) > 0 }
+}
+
 fn is_tty(fd: RawFd) -> bool {
     // SAFETY: isatty only inspects the descriptor.
     unsafe { libc::isatty(fd) == 1 }
@@ -221,17 +234,20 @@ struct Forwarder {
     state: Mutex<(Option<libc::pid_t>, Vec<libc::c_int>)>,
     /// A copy of the pseudo-terminal's master of its own, so a late SIGWINCH never meets a closed fd.
     master: Option<OwnedFd>,
+    /// Told of each signal, which asks for a stop as a cancel does.
+    stop: Arc<Stop>,
 }
 
 impl Forwarder {
     /// Blocks the held signals in this thread (every thread it starts after inherits that) and
     /// starts the thread that waits for them. It lives until the process exits.
-    fn start(master: Option<OwnedFd>) -> Arc<Self> {
+    fn start(master: Option<OwnedFd>, stop: &Arc<Stop>) -> Arc<Self> {
         hold_signals();
         let held = held_signals();
         let forwarder = Arc::new(Self {
             state: Mutex::new((None, Vec::new())),
             master,
+            stop: Arc::clone(stop),
         });
         let waiting = Arc::clone(&forwarder);
         thread::spawn(move || {
@@ -255,6 +271,7 @@ impl Forwarder {
     }
 
     fn forward(&self, signal: libc::c_int) {
+        self.stop.ask();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         match state.0 {
             // SAFETY: kill with a negative pid signals that process group; a gone group is ESRCH.
@@ -292,6 +309,8 @@ impl Forwarder {
 #[derive(Default)]
 pub(crate) struct Stop {
     state: Mutex<StopState>,
+    /// Whether a stop was ever asked for, by a cancel or a signal, the command over or not.
+    asked: AtomicBool,
 }
 
 #[derive(Default)]
@@ -355,6 +374,7 @@ impl Stop {
     /// Stops the command: SIGTERM now and SIGKILL after `grace` if it is still running, or SIGKILL
     /// straight away when `grace` is zero.
     pub(crate) fn stop(self: &Arc<Self>, grace: Duration) {
+        self.ask();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.target.is_none() {
             state.pending = Some(grace);
@@ -362,6 +382,15 @@ impl Stop {
         }
         drop(state);
         self.term_then_kill(grace);
+    }
+
+    fn ask(&self) {
+        self.asked.store(true, Ordering::Release);
+    }
+
+    /// Whether a stop was asked for, which bounds the filters once the command has ended.
+    pub(crate) fn asked(&self) -> bool {
+        self.asked.load(Ordering::Acquire)
     }
 
     fn term_then_kill(self: &Arc<Self>, grace: Duration) {
@@ -548,15 +577,21 @@ fn termios(fd: RawFd) -> Option<libc::termios> {
     }
 }
 
+/// The keys that do nothing while a filter finishes: Ctrl-Z and Ctrl-\.
+const DRAIN_OFF: [usize; 2] = [libc::VSUSP, libc::VQUIT];
+
 /// The caller's terminal as the client found it, and what it changes while the command runs:
 /// raw mode on stdin (the pseudo-terminal path, so each key goes to the command's terminal), or
 /// the terminal's foreground handed to the command's group (the pipe path with a terminal on stdin,
-/// so the command may read it). `Drop` puts it back.
+/// so the command may read it). With a filter, [`Caller::drain`] comes between the command's end and
+/// the filter's. `Drop` puts it back.
 struct Caller {
     saved: Option<libc::termios>,
     raw: bool,
     handoff: bool,
     group: Option<libc::pid_t>,
+    /// Whether `drain` changed the terminal's keys.
+    draining: bool,
 }
 
 impl Caller {
@@ -590,10 +625,47 @@ impl Caller {
         }
     }
 
+    /// The command has ended and its filter has not: a typed Ctrl-C now signals the client, while
+    /// Ctrl-Z and Ctrl-\ still do nothing. The rest of raw mode stays, for the output still to come.
+    fn drain(&mut self) {
+        // SAFETY: as in `take`. Only a terminal the client or its command has is changed.
+        unsafe {
+            if self.handoff && self.group == Some(libc::tcgetpgrp(libc::STDIN_FILENO)) {
+                libc::tcsetpgrp(libc::STDIN_FILENO, libc::getpgrp());
+            }
+            if (self.raw || self.handoff)
+                && Self::in_foreground()
+                && let Some(mut modes) = termios(libc::STDIN_FILENO)
+            {
+                if self.raw {
+                    // NOFLSH: the Ctrl-C does not discard output the terminal has yet to show.
+                    modes.c_lflag |= libc::ISIG | libc::NOFLSH;
+                }
+                for key in DRAIN_OFF {
+                    modes.c_cc[key] = libc::_POSIX_VDISABLE;
+                }
+                // Not TCSADRAIN, which would wait for a caller that is slow to read.
+                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw const modes);
+                self.draining = true;
+            }
+        }
+    }
+
     /// Puts the terminal back as it was found.
     fn give_back(&self) {
         // SAFETY: as in `take`; restoring a saved termios and the client's own group.
         unsafe {
+            // Only the keys: a pager the output is piped to may have set modes of its own.
+            if self.handoff
+                && self.draining
+                && let Some(saved) = self.saved
+                && let Some(mut modes) = termios(libc::STDIN_FILENO)
+            {
+                for key in DRAIN_OFF {
+                    modes.c_cc[key] = saved.c_cc[key];
+                }
+                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw const modes);
+            }
             if self.handoff && self.group.is_some() {
                 libc::tcsetpgrp(libc::STDIN_FILENO, libc::getpgrp());
             }
@@ -629,6 +701,7 @@ pub(crate) fn run(
         raw: pty && stdin_tty,
         handoff: !pty && Caller::in_foreground(),
         group: None,
+        draining: false,
     };
     let mut sources = Vec::new();
     // Where each source's bytes go: an fd of the caller's, or the pseudo-terminal.
@@ -676,7 +749,7 @@ pub(crate) fn run(
     let filters = filter.map(|filter| filter.start(outputs)).transpose()?;
     // The stdin copy writes to a master of its own, which outlives the copy loop's.
     let to_master = master.as_ref().map(OwnedFd::try_clone).transpose()?;
-    let forwarder = Forwarder::start(master.as_ref().map(OwnedFd::try_clone).transpose()?);
+    let forwarder = Forwarder::start(master.as_ref().map(OwnedFd::try_clone).transpose()?, stop);
     // After the forwarder, so the gate's thread inherits the held signals.
     let mut child = spawn_gated(&mut command, stop, true)?;
     phases::mark(phases, "launch");
@@ -709,11 +782,14 @@ pub(crate) fn run(
     }
 
     let done = AtomicBool::new(false);
-    let status = thread::scope(|scope| {
+    thread::scope(|scope| {
         let done = &done;
         let log = log.as_mut();
         let sinks = &sinks;
+        // Nothing is sent: the copy's end closes it.
+        let (copying, copied) = mpsc::channel::<()>();
         let pumping = scope.spawn(move || {
+            let _copying = copying;
             let deliver = |i: usize, chunk: &[u8]| write_fd(sinks[i], chunk).is_ok();
             let Some(filters) = filters else {
                 return pump(sources, log, done, deliver);
@@ -723,20 +799,24 @@ pub(crate) fn run(
                 let newline = if pty && i == 0 { "\r\n" } else { "\n" };
                 filter::Stream::new(source, filter, newline)
             });
-            filter::pump(streams.collect(), log, done, |_, _| {}, deliver);
+            let gone = |i: usize| unread(sinks[i]);
+            filter::pump(streams.collect(), log, done, stop, |_, _| {}, deliver, gone);
         });
         let status = wait(pid, &caller);
         phases::mark(phases, "command");
         stop.ended();
         done.store(true, Ordering::Release);
+        // Only for a filter that is late: until then the keys do nothing, and the terminal's modes
+        // stay as another program starting in the same pipeline may save them.
+        if filter.is_some() && copied.recv_timeout(DRAIN * 2) == Err(RecvTimeoutError::Timeout) {
+            caller.drain();
+        }
         if let Err(panic) = pumping.join() {
             std::panic::resume_unwind(panic);
         }
         phases::mark(phases, "drain");
         status
-    });
-    drop(caller);
-    status
+    })
 }
 
 /// Copies the caller's stdin to the command's terminal on a thread of its own, so input the command

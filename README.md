@@ -625,7 +625,12 @@ stdin ends, then exits 0. It should flush after every read, or prompts and progr
 
 - One process runs per output stream, started before the command, with your environment. Its stderr
   is discarded, since an error text could quote the raw output.
-- It is in a process group of its own, so Ctrl-C or a cancel does not stop it before the last output.
+- It is in a process group of its own, so a cancel, or Ctrl-C on `taskslash run`, does not stop it
+  before the last output. Once the command has ended too, the filter gets 5 more seconds, even if it
+  is still reading or printing; then it has failed. Time you take to read its output mostly does not
+  count. With a terminal on stdin, a Ctrl-C typed while the command runs goes to the command alone, so
+  press it again for the filter; Ctrl-Z does nothing while the filter finishes. Ctrl-C on `taskslash moon` ends the client and its filters at once.
+- When its client is killed, so is the filter, but not a process the filter itself started.
 - When stdout and stderr are two streams there are two filters, so the order between the two in the
   log can differ from the order they were written in.
 - The command inherits `TASKSLASH_FILTER`, so a nested `taskslash run` filters its own log too.
@@ -633,11 +638,12 @@ stdin ends, then exits 0. It should flush after every read, or prompts and progr
   still ends the job.
 
 **When a filter fails, the output is withheld.** It has failed when it ends before its input does,
-exits non-zero, or neither reads nor writes for 5 seconds once the command has ended (its process
-group is then killed). `[filter failed, output withheld]` then goes to the log and to you in place of
+exits non-zero, neither reads nor writes for 5 seconds once the command has ended, or runs out of the
+5 seconds after a cancel or Ctrl-C (its process group is then killed). `[filter failed, output withheld]` then goes to the log and to you in place of
 the rest of that stream. What the filter had already written stays, the other stream goes on, and the
-command runs to its end with its own exit code. A filter that cannot start means the command never
-runs (exit 127). TaskSlash never writes the raw output to disk.
+command runs to its end with its own exit code. If you stop reading that stream, `taskslash run`
+closes it to the command, as with no filter. A filter that cannot start means the command never runs:
+`taskslash run` exits 127, and `taskslash moon` exits 1 and records 127 for the target. TaskSlash never writes the raw output to disk.
 
 **The redactor**, `taskslash-filter-redact`, replaces each secret it knows with `[redacted]`. It knows
 values, not patterns:

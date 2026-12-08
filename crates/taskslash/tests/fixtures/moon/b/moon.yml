@@ -15,7 +15,12 @@ tasks:
   # Passes only when the repository's moon wrapper (scripts/moon.ts, which the test writes) ran it.
   wrapped:
     script: 'test "$FIXTURE_WRAPPED" = yes'
-  # Runs until it is stopped, for the test that kills its client.
+  # Writes more than the pipes between it and the caller hold.
+  big:
+    script: "head -c 500000 /dev/zero | tr '\\0' '\\n'"
+    options:
+      cache: false
+  # Runs until it is stopped, for the tests that end its client.
   hang:
     command: "sleep 600"
     options:
