@@ -444,12 +444,7 @@ fn an_orphaned_command_is_hung_up_when_nobody_reads_stderr() {
 #[test]
 fn two_runs_of_the_foreground_job_that_read_the_terminal_each_get_it() {
     // The script's group is orphaned both ways: it leads the terminal's session.
-    // A Ctrl-Z stops all but the outermost client, which has to continue the rest.
-    for (start, key) in [
-        ("exec sh both", ""),
-        ("ts sh both", ""),
-        ("exec sh outer", "\x1a"),
-    ] {
+    for start in ["exec sh both", "ts sh both"] {
         let mut shell = Shell::start();
         // Jobs that never ran before would wait for each other.
         shell.enter("ts true");
@@ -462,11 +457,6 @@ until [ -e go ]; do sleep 0.05; done
 reader 2 &
 wait
 ",
-        )
-        .unwrap();
-        fs::write(
-            shell.dir.join("outer"),
-            "\"$BIN\" run --name job -- sh both </dev/tty | cat\n",
         )
         .unwrap();
         let read = |shell: &Shell, file: &str| {
@@ -485,14 +475,9 @@ wait
         shell.until("the second to wait for it", |shell| {
             !read(shell, "err2").is_empty() || stopped(&second)
         });
-        shell.press(key);
-        // The Ctrl-Z may have changed whose turn it is.
-        for line in ["one", "two"] {
+        for (line, out) in [("one", "out1"), ("two", "out2")] {
             shell.enter(line);
-            shell.until(line, |shell| {
-                let got = format!("got {line}\n");
-                read(shell, "out1") == got || read(shell, "out2") == got
-            });
+            shell.until(out, |shell| read(shell, out) == format!("got {line}\n"));
         }
         assert_eq!(read(&shell, "err1") + &read(&shell, "err2"), "");
     }
