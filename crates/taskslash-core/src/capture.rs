@@ -8,7 +8,9 @@
 //! path SIGTSTP and SIGQUIT are too. On the pseudo-terminal path the caller's terminal is put back as
 //! it was when the command ends. On the pipe path the client's group, which a pager shares, keeps
 //! the terminal until the command asks for it, and gets it back when the command ends or stops
-//! (Ctrl-Z; on a pseudo-terminal the command's group is orphaned, so the kernel drops its stop).
+//! (Ctrl-Z; on a pseudo-terminal the command's group is orphaned, so the kernel drops its stop). When
+//! the client's own group is orphaned and the terminal is not with another command of its job,
+//! nothing can give the command the terminal it asks for, so it is hung up.
 
 use crate::filter::{self, Filter};
 use crate::phases::{self, Phases};
@@ -22,7 +24,7 @@ use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -212,6 +214,7 @@ fn held_signals(piped: bool) -> libc::sigset_t {
             }
             // A pager reading keys while the command has the terminal: it waits, not the client.
             libc::sigaddset(&raw mut set, libc::SIGTTIN);
+            libc::sigaddset(&raw mut set, libc::SIGRTMIN());
         }
         libc::sigaddset(&raw mut set, libc::SIGWINCH);
         libc::sigaddset(&raw mut set, libc::SIGTTOU);
@@ -277,6 +280,8 @@ struct Forwarder {
     stop: Arc<Stop>,
     /// Counted up before and after each write to the caller: odd while one is under way.
     writes: AtomicU64,
+    /// Told when `Forwarding::settling` is over.
+    settled: Condvar,
 }
 
 #[derive(Default)]
@@ -289,6 +294,8 @@ struct Forwarding {
     ended: bool,
     /// A SIGTSTP came, and the client has not stopped since.
     suspended: bool,
+    /// [`Forwarder::settle`] waits for the signals that came before it.
+    settling: bool,
 }
 
 impl Forwarder {
@@ -307,6 +314,7 @@ impl Forwarder {
             master,
             stop: Arc::clone(stop),
             writes: AtomicU64::new(0),
+            settled: Condvar::new(),
         });
         let waiting = Arc::clone(&forwarder);
         thread::spawn(move || waiting.wait_for_signals(&wanted));
@@ -336,6 +344,10 @@ impl Forwarder {
                 libc::SIGWINCH => self.resize(),
                 // The client's own, meant for the rest of its group.
                 libc::SIGTSTP if own => {}
+                signal if signal == libc::SIGRTMIN() => {
+                    self.state().settling = false;
+                    self.settled.notify_all();
+                }
                 1.. => self.forward(signal),
                 _ => self.suspend_if_held_up(&mut writes),
             }
@@ -353,6 +365,21 @@ impl Forwarder {
             state.suspended = false;
             drop(state);
             suspend(libc::SIGTSTP, false);
+        }
+    }
+
+    /// Returns once every signal that came before is forwarded (pipe path only): the kernel hands
+    /// out pending signals lowest number first, so the client's own SIGRTMIN comes after them.
+    fn settle(&self) {
+        let mut state = self.state();
+        state.settling = true;
+        // SAFETY: signals this process, where only the forwarder's thread takes it.
+        unsafe { libc::kill(libc::getpid(), libc::SIGRTMIN()) };
+        while state.settling {
+            state = self
+                .settled
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
         }
     }
 
@@ -962,10 +989,164 @@ fn forward_input(to_master: OwnedFd) {
     });
 }
 
+/// A process, as `/proc/<pid>/stat` tells it.
+struct Process {
+    stopped: bool,
+    /// Over, and only waiting to be reaped.
+    dead: bool,
+    parent: libc::pid_t,
+    group: libc::pid_t,
+    session: libc::pid_t,
+}
+
+impl Process {
+    fn read(pid: libc::pid_t) -> Option<Self> {
+        let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+        let stat = String::from_utf8_lossy(&stat);
+        // The name before the last ")" may hold anything.
+        let fields: Vec<_> = stat.rsplit_once(") ")?.1.split_whitespace().collect();
+        let number = |i: usize| fields.get(i)?.parse::<libc::pid_t>().ok();
+        Some(Self {
+            // A dead main thread with others still running is not the process's end.
+            dead: matches!(fields[..], ["Z" | "X", ..]) && number(17)? <= 1,
+            stopped: fields[0] == "T",
+            parent: number(1)?,
+            group: number(2)?,
+            session: number(3)?,
+        })
+    }
+}
+
+/// Whether the client's process group is orphaned, by the kernel's rule: no live member has a parent
+/// in another group of the same session, which is where a shell that could continue it would be.
+/// False when `/proc` does not tell.
+fn orphaned() -> bool {
+    // SAFETY: these only read.
+    let (pid, own, session) = unsafe { (libc::getpid(), libc::getpgrp(), libc::getsid(0)) };
+    // Either is 0 when its leader is outside this pid namespace; `/proc` may be another's.
+    if own <= 0
+        || session <= 0
+        || std::fs::read_link("/proc/self").ok() != Some(pid.to_string().into())
+    {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    !entries
+        .flatten()
+        .filter_map(|entry| Process::read(entry.file_name().to_str()?.parse().ok()?))
+        .filter(|member| member.group == own && !member.dead && member.parent > 0)
+        // SAFETY: getsid and getpgid only read; a process that is gone is -1.
+        .any(|member| unsafe {
+            libc::getsid(member.parent) == session
+                // A parent in the group that cannot be read may have one outside it.
+                && (libc::getpgid(member.parent) != own || Process::read(member.parent).is_none())
+        })
+}
+
+/// Whether the terminal may still come back to the client's group with no shell to hand it over: it
+/// is with that group, or with one started from it (another run's command). True as well when the
+/// foreground's leader is gone: the run that lent it the terminal may be taking it back.
+fn foreground_may_return() -> bool {
+    // SAFETY: these only read; a closed terminal is -1.
+    let (mut pid, own, session) = unsafe {
+        (
+            libc::tcgetpgrp(libc::STDIN_FILENO),
+            libc::getpgrp(),
+            libc::getsid(0),
+        )
+    };
+    if pid < 0 {
+        return false;
+    }
+    loop {
+        match Process::read(pid) {
+            None => return true,
+            Some(process) if process.group == own => return true,
+            Some(process) if process.session != session || pid == session => return false,
+            Some(process) => pid = process.parent,
+        }
+    }
+}
+
+/// Whether the leader of the terminal's foreground is stopped. After a Ctrl-Z in a nested run that can
+/// be one under the client's own command, waiting for the client to continue it.
+fn foreground_is_stopped() -> bool {
+    // SAFETY: tcgetpgrp only reads; a closed terminal is -1.
+    let leader = unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) };
+    Process::read(leader).is_some_and(|leader| leader.stopped)
+}
+
+/// Whether the child `pid` has ended, leaving it to be reaped.
+fn has_ended(pid: libc::pid_t) -> bool {
+    // SAFETY: fills a local siginfo, whose pid stays 0 while the child has not ended.
+    unsafe {
+        let mut info = std::mem::zeroed::<libc::siginfo_t>();
+        let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        libc::waitid(libc::P_PID, pid.cast_unsigned(), &raw mut info, flags) < 0
+            || info.si_pid() != 0
+    }
+}
+
+/// The command `pid` stopped with `signal` for want of a terminal the client cannot lend now.
+/// Returns when it is to be continued: after a stop of the client (its whole group when `group`),
+/// or, in an orphaned group, where the kernel drops that stop, once the terminal may be free. False
+/// when it will never be.
+fn wait_for_terminal(
+    pid: libc::pid_t,
+    signal: libc::c_int,
+    group: bool,
+    forwarder: &Forwarder,
+) -> bool {
+    if !orphaned() {
+        // An `fg` while `/proc` was read: the command asks again, and gets it.
+        if Caller::in_foreground() {
+            return true;
+        }
+        // Still asking for the terminal, so an outer `taskslash run` can lend it.
+        suspend(signal, group);
+        // A SIGHUP that came meanwhile reaches the command before it is continued and asks again.
+        forwarder.settle();
+        return true;
+    }
+    if !foreground_may_return() {
+        return false;
+    }
+    loop {
+        thread::sleep(DRAIN);
+        if forwarder.stop.asked()
+            || has_ended(pid)
+            || Caller::in_foreground()
+            || foreground_is_stopped()
+            || !foreground_may_return()
+        {
+            return true;
+        }
+    }
+}
+
+/// Says why the command was hung up. It waits a moment for that to be written, not for ever: the
+/// run has to end when nobody reads its stderr.
+fn say_hung_up() {
+    let (writing, written) = mpsc::channel::<()>();
+    thread::spawn(move || {
+        let _writing = writing;
+        // Past std's lock on stderr, which a stuck write would keep from everyone else.
+        let _ = write_fd(
+            libc::STDERR_FILENO,
+            b"taskslash: the command wanted the terminal, and nothing can bring this run to the foreground: hanging it up\n",
+        );
+    });
+    let _ = written.recv_timeout(Duration::from_secs(1));
+}
+
 /// Waits for `pid` to end. When it stops for want of the terminal, it gets it if the client's group
 /// has it. When it stops otherwise (Ctrl-Z), the client gives the terminal back and stops its own
-/// group the same way; when continued, it continues the command.
+/// group the same way; when continued, it continues the command. When it wants a terminal that
+/// nothing can bring to the client's group, it is hung up, and killed if it asks again.
 fn wait(pid: libc::pid_t, caller: &Caller, forwarder: &Forwarder) -> io::Result<ExitStatus> {
+    let mut hung_up = false;
     loop {
         let mut status = 0;
         // SAFETY: waits for our own child; `status` is written.
@@ -982,21 +1163,25 @@ fn wait(pid: libc::pid_t, caller: &Caller, forwarder: &Forwarder) -> io::Result<
             if caller.lend(signal, &forwarder.stop) {
                 continue;
             }
+            let tty = is_tty(libc::STDIN_FILENO);
+            let piped = forwarder.master.is_none();
+            let asks = piped && tty && matches!(signal, libc::SIGTTIN | libc::SIGTTOU);
+            if asks && hung_up {
+                // SAFETY: kills the command's group.
+                unsafe { libc::kill(-pid, libc::SIGKILL) };
+                continue;
+            }
             caller.give_back();
             // After a Ctrl-Z that came to the client the rest of its group has had it too. A second
             // SIGTSTP while less handles the first would stop less again after `fg`.
             let told = std::mem::take(&mut forwarder.state().suspended);
-            let piped = forwarder.master.is_none();
-            let tty = is_tty(libc::STDIN_FILENO);
             // Stops the client the way the command was stopped: its whole group (a shell's job)
             // under job control, else itself. It returns once continued.
-            if piped && (tty || signal == libc::SIGTSTP) {
-                // Still asking for the terminal, so an outer `taskslash run` can lend it.
-                let stop = match signal {
-                    libc::SIGTTIN | libc::SIGTTOU if tty => signal,
-                    _ => libc::SIGTSTP,
-                };
-                suspend(stop, tty && !told);
+            let mut hang_up = false;
+            if asks {
+                hang_up = !wait_for_terminal(pid, signal, !told, forwarder);
+            } else if piped && (tty || signal == libc::SIGTSTP) {
+                suspend(libc::SIGTSTP, tty && !told);
             } else {
                 // SAFETY: signals the client's own group, or the client.
                 unsafe {
@@ -1008,8 +1193,15 @@ fn wait(pid: libc::pid_t, caller: &Caller, forwarder: &Forwarder) -> io::Result<
                 }
             }
             caller.take();
+            if hang_up {
+                hung_up = true;
+                forwarder.forward(libc::SIGHUP);
+            }
             // SAFETY: continues the command's group.
             unsafe { libc::kill(-pid, libc::SIGCONT) };
+            if hang_up {
+                say_hung_up();
+            }
             continue;
         }
         return Ok(ExitStatus::from_raw(status));
