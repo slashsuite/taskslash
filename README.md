@@ -77,6 +77,8 @@ the whole output is still there afterwards: `taskslash logs --last 'bun run'`.
 `taskslash moon` does the same for each target: its stdout and stderr go to you and into that
 target's own log.
 
+To keep secrets out of the log and the terminal, run jobs through a [filter](#filter-plugins).
+
 A log holds stdout and stderr together, in the order the client read them, with nothing added. It
 is a file per job in `logs` beside the database (`~/.local/state/taskslash/logs/` by default, so
 `TASKSLASH_DB` moves it too), or in `$TASKSLASH_LOGS`. The daemon creates the directory with mode 0700 when it is missing (one that is already there keeps its mode), and each log is 0600.
@@ -535,7 +537,7 @@ There are three kinds:
 | --- | --- | --- |
 | command | `taskslash <name> [args...]` runs `taskslash-<name> [args...]` | here now |
 | listener | follows the daemon's event stream (job queued, started, finished) and changes nothing | here now |
-| filter | rewrites a job's output on its way to the log and the terminal (secret redaction) | coming |
+| filter | rewrites a job's output on its way to the log and the terminal (secret redaction) | here now |
 
 A command plugin replaces the `taskslash` process, so its exit code and signals are its own. Built-in
 commands always win: a `taskslash-run` never runs. With no `taskslash-<name>` on `PATH`,
@@ -605,6 +607,54 @@ A slow listener never slows a job. The daemon queues at most 1024 events for eac
 never waits for one: an event that does not fit is dropped for that listener, and the next event it
 does get is preceded by one `dropped` with how many it missed (its `seq` is the last missed one's).
 A listener whose connection fails is removed.
+
+#### Filter plugins
+
+A filter rewrites a job's output before it reaches the log or your terminal. `TASKSLASH_FILTER=<name>`
+in your environment makes `taskslash run` and `taskslash moon` pass it through
+`taskslash-filter-<name>` from `PATH`. It is one name, not a list. With no such program, both exit 2
+and submit nothing. Unset or empty, there is no filter and no extra process.
+
+```bash
+cargo install --locked --path crates/taskslash-redact         # puts taskslash-filter-redact on PATH
+TASKSLASH_FILTER=redact taskslash run -- ./deploy.sh
+```
+
+**The contract.** A filter reads the raw bytes on stdin and writes what may be kept to stdout until
+stdin ends, then exits 0. It should flush after every read, or prompts and progress bars wait.
+
+- One process runs per output stream, started before the command, with your environment. Its stderr
+  is discarded, since an error text could quote the raw output.
+- It is in a process group of its own, so Ctrl-C or a cancel does not stop it before the last output.
+- When stdout and stderr are two streams there are two filters, so the order between the two in the
+  log can differ from the order they were written in.
+- The command inherits `TASKSLASH_FILTER`, so a nested `taskslash run` filters its own log too.
+- A filter that does not read holds the command back, as a slow terminal does. `taskslash cancel`
+  still ends the job.
+
+**When a filter fails, the output is withheld.** It has failed when it ends before its input does,
+exits non-zero, or neither reads nor writes for 5 seconds once the command has ended (its process
+group is then killed). `[filter failed, output withheld]` then goes to the log and to you in place of
+the rest of that stream. What the filter had already written stays, the other stream goes on, and the
+command runs to its end with its own exit code. A filter that cannot start means the command never
+runs (exit 127). TaskSlash never writes the raw output to disk.
+
+**The redactor**, `taskslash-filter-redact`, replaces each secret it knows with `[redacted]`. It knows
+values, not patterns:
+
+- the value of every environment variable whose name ends in `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`,
+  `PASSPHRASE`, `CREDENTIALS` or `KEY` (any case), when it is at least 8 bytes long;
+- the value of every variable named in `TASKSLASH_REDACT` (`TASKSLASH_REDACT=PIN,DB_URL`), at any
+  length.
+
+A value with line breaks counts as its separate lines, each held to the same length rule.
+
+It does not cover:
+
+- a secret in the command line itself, which is still stored and shown;
+- files a tool writes itself: moon's own cache keeps the raw output of its tasks;
+- a secret that is not in the environment, such as one read from a file or a secret store;
+- a secret the program encodes or breaks up with colour codes.
 
 #### Benchmark
 
@@ -683,6 +733,7 @@ The same command also upgrades: rerun it after pulling a new `main`, and a job r
 | `crates/taskslash` | the `taskslash` command (the Rust binary) |
 | `crates/taskslash-floor` | a bare pass-through and a start benchmark, the floor TaskSlash's own overhead is read against |
 | `crates/taskslash-benchmark` | the `taskslash benchmark` command plugin |
+| `crates/taskslash-redact` | the secret redactor, a filter plugin |
 | `scripts` | the repo checks, and `record-machine.ts`, which records a proof run |
 
 ## Develop

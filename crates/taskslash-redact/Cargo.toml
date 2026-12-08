@@ -1,0 +1,15 @@
+[package]
+name = "taskslash-redact"
+description = "The secret redactor, a TaskSlash filter plugin."
+license = "MIT"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "taskslash-filter-redact"
+path = "src/main.rs"
+
+[lints]
+workspace = true

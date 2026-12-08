@@ -4,6 +4,7 @@
 use crate::Error;
 use crate::capture::{Stop, pump, spawn_gated};
 use crate::client::{Demand, GiveUp, Job, Report, run_job};
+use crate::filter::{self, Filter};
 use crate::moon::{self, Node};
 use crate::protocol::Class;
 use std::env;
@@ -56,6 +57,7 @@ pub fn moon(
     force: bool,
     class: Class,
 ) -> Result<i32, Error> {
+    let filter = Filter::from_env()?;
     let root = moon::find_root(cwd)
         .ok_or_else(|| {
             Error::usage(format!(
@@ -93,9 +95,16 @@ pub fn moon(
     let nodes = moon::graph(&tasks, targets)?;
     let repo = moon::repo_name(&root);
 
-    let ends = schedule(&nodes, |node| {
-        run_node(socket, &root, &moon, &repo, node, force, class)
-    });
+    let asked = Asked {
+        socket,
+        root: &root,
+        moon: &moon,
+        repo: &repo,
+        force,
+        class,
+        filter: filter.as_ref(),
+    };
+    let ends = schedule(&nodes, |node| run_node(&asked, node));
 
     let mut out = io::stdout().lock();
     let mut text = String::from("\n");
@@ -196,17 +205,29 @@ fn schedule(nodes: &[Node], run: impl Fn(&Node) -> End + Sync) -> Vec<End> {
         .collect()
 }
 
-/// Runs one node as a daemon job: `<moon> run <target> --upstream none [--force]`, `moon` being
-/// the command that stands for moon (`moon::moon_command`).
-fn run_node(
-    socket: &Path,
-    root: &Path,
-    moon: &[OsString],
-    repo: &str,
-    node: &Node,
+/// What every node of one `taskslash moon` shares.
+struct Asked<'a> {
+    socket: &'a Path,
+    root: &'a Path,
+    /// The command that stands for moon (`moon::moon_command`).
+    moon: &'a [OsString],
+    repo: &'a str,
     force: bool,
     class: Class,
-) -> End {
+    filter: Option<&'a Filter>,
+}
+
+/// Runs one node as a daemon job: `<moon> run <target> --upstream none [--force]`.
+fn run_node(asked: &Asked, node: &Node) -> End {
+    let &Asked {
+        socket,
+        root,
+        moon,
+        repo,
+        force,
+        class,
+        filter,
+    } = asked;
     let mut argv: Vec<OsString> = moon.to_vec();
     argv.extend([
         "run".into(),
@@ -233,7 +254,7 @@ fn run_node(
             command.env("PATH", path);
         }
         let clock = Instant::now();
-        let ran = exec(command, &node.target, log, stop);
+        let ran = exec(command, &node.target, log, stop, filter);
         wall = clock.elapsed();
         let (status, cached) = ran?;
         let report = Report {
@@ -262,14 +283,17 @@ fn run_node(
 /// Runs `command` with its stdout and stderr passed through line by line, each to the matching
 /// stream and both into `log`, and says whether moon replayed `target` from its cache: moon prints
 /// `<target> (cached, <hash>)` on stdout then. (The target's `lastRun.json` cannot say: moon
-/// rewrites its `lastRunTime` on a cache hit too.)
+/// rewrites its `lastRunTime` on a cache hit too.) With a `filter`, each stream goes through one
+/// first, and moon's line is looked for in what moon printed, so a filter cannot hide it.
 fn exec(
     mut command: Command,
     target: &str,
     mut log: Option<File>,
     stop: &Arc<Stop>,
+    filter: Option<&Filter>,
 ) -> io::Result<(ExitStatus, bool)> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let filters = filter.map(|filter| filter.start(2)).transpose()?;
     // moon shares this process's group, so a cancel signals moon and what it started. Held before
     // exec until the daemon knows its pid, so a client killed in between leaves no moon running.
     let mut child = spawn_gated(&mut command, stop, false)?;
@@ -294,28 +318,45 @@ fn exec(
         let marker = &marker;
         let pumping = scope.spawn(move || {
             let mut cached = false;
-            let mut partial: Vec<Vec<u8>> = vec![Vec::new(); is_stdout.len()];
-            let emit = |i: usize, line: &[u8], cached: &mut bool| {
-                // A closed stream is no reason to stop the job; keep reading so it never blocks.
-                if is_stdout[i] {
-                    *cached |= plain(line).contains(marker.as_str());
-                    let _ = io::stdout().lock().write_all(line);
-                } else {
-                    let _ = io::stderr().lock().write_all(line);
-                }
+            let mut look = |i: usize, line: &[u8]| {
+                cached |= is_stdout[i] && plain(line).contains(marker.as_str());
             };
-            pump(sources, log, done, |i, chunk| {
-                partial[i].extend_from_slice(chunk);
-                while let Some(at) = partial[i].iter().position(|&b| b == b'\n') {
-                    let line: Vec<u8> = partial[i].drain(..=at).collect();
-                    emit(i, &line, &mut cached);
-                }
-                true
-            });
-            for (i, rest) in partial.iter().enumerate() {
-                if !rest.is_empty() {
-                    emit(i, rest, &mut cached);
-                }
+            let show = |i: usize, line: &[u8]| {
+                // A closed stream is no reason to stop the job; keep reading so it never blocks.
+                let _ = if is_stdout[i] {
+                    io::stdout().lock().write_all(line)
+                } else {
+                    io::stderr().lock().write_all(line)
+                };
+            };
+            let mut shown = Lines::new(is_stdout.len());
+            if let Some(filters) = filters {
+                let mut looked = Lines::new(is_stdout.len());
+                let streams = sources.into_iter().zip(filters);
+                let streams =
+                    streams.map(|(source, filter)| filter::Stream::new(source, filter, "\n"));
+                filter::pump(
+                    streams.collect(),
+                    log,
+                    done,
+                    |i, chunk| looked.add(i, chunk, &mut look),
+                    |i, chunk| {
+                        shown.add(i, chunk, show);
+                        true
+                    },
+                );
+                looked.end(look);
+                shown.end(show);
+            } else {
+                let mut both = |i: usize, line: &[u8]| {
+                    look(i, line);
+                    show(i, line);
+                };
+                pump(sources, log, done, |i, chunk| {
+                    shown.add(i, chunk, &mut both);
+                    true
+                });
+                shown.end(both);
             }
             cached
         });
@@ -325,6 +366,33 @@ fn exec(
         let cached = pumping.join().unwrap_or(false);
         Ok((status?, cached))
     })
+}
+
+/// Joins each stream's chunks into lines. A line reaches the callback with its newline.
+struct Lines(Vec<Vec<u8>>);
+
+impl Lines {
+    fn new(streams: usize) -> Self {
+        Self(vec![Vec::new(); streams])
+    }
+
+    fn add(&mut self, i: usize, chunk: &[u8], mut each: impl FnMut(usize, &[u8])) {
+        let partial = &mut self.0[i];
+        partial.extend_from_slice(chunk);
+        while let Some(at) = partial.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = partial.drain(..=at).collect();
+            each(i, &line);
+        }
+    }
+
+    /// The last line of each stream that ended without a newline.
+    fn end(self, mut each: impl FnMut(usize, &[u8])) {
+        for (i, rest) in self.0.iter().enumerate() {
+            if !rest.is_empty() {
+                each(i, rest);
+            }
+        }
+    }
 }
 
 /// `line` as text with its terminal escape sequences (`ESC [ ... <letter>`) taken out.

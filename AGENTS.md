@@ -19,6 +19,7 @@ toolchain, so moon never downloads Bun or runs `bun install`. Keep it that way (
 | `bin` | `crates/taskslash` | the `taskslash` binary (argv only, over `taskslash-core`) and its systemd user unit |
 | `floor` | `crates/taskslash-floor` | a bare pass-through and a start benchmark (`floor:bench`, not in the gate) |
 | `benchmark` | `crates/taskslash-benchmark` | the `taskslash benchmark` command plugin |
+| `redact` | `crates/taskslash-redact` | the secret redactor, a filter plugin (`taskslash-filter-redact`) |
 | `scripts` | `scripts` | the repo checks (typecheck and lint only) |
 
 The `gate` job in `.github/workflows/ci.yml` runs these on GitHub-hosted runners (`ubuntu-latest`),

@@ -13,6 +13,7 @@ projects:
   bin: "crates/taskslash"
   floor: "crates/taskslash-floor"
   benchmark: "crates/taskslash-benchmark"
+  redact: "crates/taskslash-redact"
   scripts: "scripts"
 
 vcs:
