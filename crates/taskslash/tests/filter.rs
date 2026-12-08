@@ -7,6 +7,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -150,9 +151,8 @@ fn signal(run: &Child, signal: libc::c_int) {
     assert_eq!(sent, 0);
 }
 
-/// Runs `command` with a pseudo-terminal as its stdout and stderr: its exit code and what the
-/// terminal got.
-fn on_terminal(mut command: Command) -> (Option<i32>, String) {
+/// A new pseudo-terminal: (master, slave).
+fn terminal() -> (OwnedFd, OwnedFd) {
     let (mut master, mut slave) = (-1, -1);
     let none = std::ptr::null_mut();
     // SAFETY: openpty writes two fds; null settings and size take the defaults.
@@ -167,7 +167,13 @@ fn on_terminal(mut command: Command) -> (Option<i32>, String) {
     };
     assert_eq!(ok, 0, "openpty");
     // SAFETY: two fresh fds nothing else owns.
-    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) }
+}
+
+/// Runs `command` with a pseudo-terminal as its stdout and stderr: its exit code and what the
+/// terminal got.
+fn on_terminal(mut command: Command) -> (Option<i32>, String) {
+    let (master, slave) = terminal();
     command.stdout(slave.try_clone().unwrap()).stderr(slave);
     let reading = thread::spawn(move || {
         let mut seen = Vec::new();
@@ -455,14 +461,57 @@ fn sigterm_ends_a_filter_that_prints_without_end() {
 }
 
 #[test]
+fn a_typed_ctrl_c_ends_a_filter_that_prints_without_end() {
+    for piped in [false, true] {
+        let daemon = Daemon::with_filter(
+            "cat >/dev/null; echo >over; while :; do echo more; sleep 0.1; done",
+        );
+        let (master, slave) = terminal();
+        let mut command = daemon.job("echo one");
+        command
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(slave);
+        if piped {
+            command.stdout(Stdio::null());
+        }
+        // SAFETY: setsid and ioctl are async-signal-safe; they make the terminal on stdin the
+        // client's own, so a key typed there can signal it.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut run = command.spawn().unwrap();
+        drop(command);
+        let mut keys = fs::File::from(master);
+        let mut screen = keys.try_clone().unwrap();
+        let reading = thread::spawn(move || screen.read_to_end(&mut Vec::new()));
+        wait_for("the command to be over", 10, || {
+            daemon.dir.join("over").exists().then_some(())
+        });
+        // The client takes a moment to see that too.
+        thread::sleep(Duration::from_secs(1));
+        keys.write_all(b"\x03").unwrap();
+        assert_eq!(ends_within(&mut run, 10), Some(0), "piped: {piped}");
+        let _ = reading.join().unwrap();
+        assert!(daemon.recorded().1.trim_end().ends_with(MARKER));
+    }
+}
+
+#[test]
 fn a_caller_that_stalls_after_a_sigint_is_not_the_filters_failure() {
-    let daemon = Daemon::with_filter("exec cat");
+    let daemon = Daemon::with_filter("cat >held.$$; echo >over; sleep 2; exec cat held.$$");
     let run = daemon.job("head -c 100000 /dev/zero").spawn().unwrap();
-    // The command has ended and the caller's pipe is full.
-    thread::sleep(Duration::from_secs(2));
+    wait_for("the command to be over", 10, || {
+        daemon.dir.join("over").exists().then_some(())
+    });
     signal(&run, libc::SIGINT);
-    // Longer than a filter gets after that.
-    thread::sleep(Duration::from_secs(7));
+    // The filter prints 2 s from here, more than the caller's pipe holds, and has 5 s in all.
+    thread::sleep(Duration::from_secs(9));
     let out = run.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(0));
     assert!(out.stdout == vec![0; 100_000], "{} bytes", out.stdout.len());

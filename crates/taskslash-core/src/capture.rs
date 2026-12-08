@@ -737,7 +737,7 @@ pub(crate) fn run(
     }
 
     let done = AtomicBool::new(false);
-    let status = thread::scope(|scope| {
+    thread::scope(|scope| {
         let done = &done;
         let log = log.as_mut();
         let sinks = &sinks;
@@ -758,14 +758,16 @@ pub(crate) fn run(
         phases::mark(phases, "command");
         stop.ended();
         done.store(true, Ordering::Release);
+        // A filter can go on long after the command: Ctrl-C now has to reach the client.
+        if filter.is_some() {
+            drop(caller);
+        }
         if let Err(panic) = pumping.join() {
             std::panic::resume_unwind(panic);
         }
         phases::mark(phases, "drain");
         status
-    });
-    drop(caller);
-    status
+    })
 }
 
 /// Copies the caller's stdin to the command's terminal on a thread of its own, so input the command
