@@ -252,6 +252,27 @@ fn a_backgrounded_run_leaves_the_terminal_to_the_shell() {
 }
 
 #[test]
+fn bg_continues_a_command_that_only_stopped_in_part() {
+    let mut shell = Shell::start();
+    // As when Ctrl-Z comes between a shell's vfork and the exec: the child stops, its parent does not,
+    // so the client is never told of a stop and is still running when the shell continues the job.
+    shell.enter("mkfifo go; ts sh -c 'trap : TSTP; sh -c \"echo \\$\\$ >pid; read x <go\"; echo do$((1+1))ne' | cat");
+    let pid = shell.pid();
+    shell.press("\x1a");
+    shell.see("Stopped");
+    shell.see(PROMPT);
+    shell.until("the child to stop", |_| stopped(&pid));
+    shell.enter("bg");
+    shell.see(PROMPT);
+    shell.enter("echo >go");
+    shell.see("do2ne");
+    shell.until("the run to end", |shell| {
+        shell.jobs() == serde_json::json!([])
+    });
+    shell.answers();
+}
+
+#[test]
 fn a_pager_shows_the_first_page_and_q_gives_the_prompt() {
     for filter in [None, Some(LATE)] {
         for (command, line) in [
