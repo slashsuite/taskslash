@@ -163,6 +163,18 @@ fn write_fd(fd: RawFd, mut bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether nothing reads what is written to `fd` any more, found without writing.
+fn unread(fd: RawFd) -> bool {
+    let mut sink = libc::pollfd {
+        fd,
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd; a zero wait returns at once. Only POLLERR, POLLHUP and POLLNVAL are
+    // told when nothing is asked.
+    unsafe { libc::poll(&raw mut sink, 1, 0) > 0 }
+}
+
 fn is_tty(fd: RawFd) -> bool {
     // SAFETY: isatty only inspects the descriptor.
     unsafe { libc::isatty(fd) == 1 }
@@ -221,17 +233,20 @@ struct Forwarder {
     state: Mutex<(Option<libc::pid_t>, Vec<libc::c_int>)>,
     /// A copy of the pseudo-terminal's master of its own, so a late SIGWINCH never meets a closed fd.
     master: Option<OwnedFd>,
+    /// Told of each signal, which asks for a stop as a cancel does.
+    stop: Arc<Stop>,
 }
 
 impl Forwarder {
     /// Blocks the held signals in this thread (every thread it starts after inherits that) and
     /// starts the thread that waits for them. It lives until the process exits.
-    fn start(master: Option<OwnedFd>) -> Arc<Self> {
+    fn start(master: Option<OwnedFd>, stop: &Arc<Stop>) -> Arc<Self> {
         hold_signals();
         let held = held_signals();
         let forwarder = Arc::new(Self {
             state: Mutex::new((None, Vec::new())),
             master,
+            stop: Arc::clone(stop),
         });
         let waiting = Arc::clone(&forwarder);
         thread::spawn(move || {
@@ -255,6 +270,7 @@ impl Forwarder {
     }
 
     fn forward(&self, signal: libc::c_int) {
+        self.stop.ask();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         match state.0 {
             // SAFETY: kill with a negative pid signals that process group; a gone group is ESRCH.
@@ -292,6 +308,8 @@ impl Forwarder {
 #[derive(Default)]
 pub(crate) struct Stop {
     state: Mutex<StopState>,
+    /// Whether a stop was ever asked for, by a cancel or a signal, the command over or not.
+    asked: AtomicBool,
 }
 
 #[derive(Default)]
@@ -355,6 +373,7 @@ impl Stop {
     /// Stops the command: SIGTERM now and SIGKILL after `grace` if it is still running, or SIGKILL
     /// straight away when `grace` is zero.
     pub(crate) fn stop(self: &Arc<Self>, grace: Duration) {
+        self.ask();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.target.is_none() {
             state.pending = Some(grace);
@@ -362,6 +381,15 @@ impl Stop {
         }
         drop(state);
         self.term_then_kill(grace);
+    }
+
+    fn ask(&self) {
+        self.asked.store(true, Ordering::Release);
+    }
+
+    /// Whether a stop was asked for, which bounds the filters once the command has ended.
+    pub(crate) fn asked(&self) -> bool {
+        self.asked.load(Ordering::Acquire)
     }
 
     fn term_then_kill(self: &Arc<Self>, grace: Duration) {
@@ -676,7 +704,7 @@ pub(crate) fn run(
     let filters = filter.map(|filter| filter.start(outputs)).transpose()?;
     // The stdin copy writes to a master of its own, which outlives the copy loop's.
     let to_master = master.as_ref().map(OwnedFd::try_clone).transpose()?;
-    let forwarder = Forwarder::start(master.as_ref().map(OwnedFd::try_clone).transpose()?);
+    let forwarder = Forwarder::start(master.as_ref().map(OwnedFd::try_clone).transpose()?, stop);
     // After the forwarder, so the gate's thread inherits the held signals.
     let mut child = spawn_gated(&mut command, stop, true)?;
     phases::mark(phases, "launch");
@@ -723,7 +751,8 @@ pub(crate) fn run(
                 let newline = if pty && i == 0 { "\r\n" } else { "\n" };
                 filter::Stream::new(source, filter, newline)
             });
-            filter::pump(streams.collect(), log, done, |_, _| {}, deliver);
+            let gone = |i: usize| unread(sinks[i]);
+            filter::pump(streams.collect(), log, done, stop, |_, _| {}, deliver, gone);
         });
         let status = wait(pid, &caller);
         phases::mark(phases, "command");

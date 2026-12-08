@@ -128,6 +128,28 @@ fn wait_for<T>(what: &str, secs: u64, mut found: impl FnMut() -> Option<T>) -> T
     }
 }
 
+/// The exit code of `run`, which has to end within `secs`; one that does not is killed.
+fn ends_within(run: &mut Child, secs: u64) -> Option<i32> {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if let Some(status) = run.try_wait().unwrap() {
+            return status.code();
+        }
+        if Instant::now() >= deadline {
+            run.kill().unwrap();
+            run.wait().unwrap();
+            panic!("the run was still going after {secs} s");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn signal(run: &Child, signal: libc::c_int) {
+    // SAFETY: signals a child of ours that is not reaped yet.
+    let sent = unsafe { libc::kill(run.id().try_into().unwrap(), signal) };
+    assert_eq!(sent, 0);
+}
+
 /// Runs `command` with a pseudo-terminal as its stdout and stderr: its exit code and what the
 /// terminal got.
 fn on_terminal(mut command: Command) -> (Option<i32>, String) {
@@ -349,4 +371,99 @@ fn a_caller_that_stops_reading_ends_the_command_by_sigpipe_with_no_marker() {
         assert_eq!(status.code(), Some(128 + libc::SIGPIPE));
         assert!(!daemon.recorded().1.contains(MARKER));
     }
+}
+
+#[test]
+fn a_caller_that_leaves_after_the_filter_failed_ends_the_command_as_with_no_filter() {
+    let daemon = Daemon::with_filter("exit 0");
+    let mut plain = daemon.job("exec yes");
+    plain.env_remove("TASKSLASH_FILTER");
+    for (mut command, first) in [(plain, "y"), (daemon.job("exec yes"), MARKER)] {
+        let mut run = command.spawn().unwrap();
+        let mut line = String::new();
+        BufReader::new(run.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line, format!("{first}\n"));
+        let code = 128 + libc::SIGPIPE;
+        assert_eq!(ends_within(&mut run, 5), Some(code));
+        assert_eq!(daemon.recorded().0, Some(code.into()));
+    }
+}
+
+#[test]
+fn a_hung_filter_ends_with_its_killed_client() {
+    let daemon = Daemon::start();
+    filter::script(&daemon.dir, "x", filter::HANGS);
+    let mut run = daemon.job("exec sleep 600").spawn().unwrap();
+    let filters = filter::hanging(&daemon.dir);
+    run.kill().unwrap();
+    run.wait().unwrap();
+    filter::assert_gone(filters);
+}
+
+/// A filter that prints without end once its input has ended, to a caller that reads all the time
+/// but slower than the filter prints: `ask` (given the run and its job number) ends the run.
+fn ends_an_endless_filter(ask: impl FnOnce(&Daemon, &Child, u64)) {
+    let daemon = Daemon::with_filter(
+        "read -r line || exit 0
+cat >/dev/null
+echo > over
+exec yes more",
+    );
+    let mut run = daemon.job("echo one").spawn().unwrap();
+    let mut stdout = run.stdout.take().unwrap();
+    // About 3 MB/s, which bounds the log too.
+    let reading = thread::spawn(move || {
+        let mut buf = vec![0; 65536];
+        while stdout.read(&mut buf).unwrap() > 0 {
+            thread::sleep(Duration::from_millis(20));
+        }
+    });
+    wait_for("the command to be over", 10, || {
+        daemon.dir.join("over").exists().then_some(())
+    });
+    let jobs = || daemon.json(&["status", "--json"])["jobs"].clone();
+    let job = jobs()[0]["job"].as_u64().expect("the job is listed");
+    ask(&daemon, &run, job);
+    assert_eq!(ends_within(&mut run, 10), Some(0));
+    reading.join().unwrap();
+    assert_eq!(jobs(), serde_json::json!([]));
+    let (code, log) = daemon.recorded();
+    assert_eq!(code, Some(0));
+    assert!(log.ends_with(&format!("\n{MARKER}\n")));
+}
+
+#[test]
+fn cancel_ends_a_filter_that_prints_without_end() {
+    ends_an_endless_filter(|daemon, _, job| {
+        let cancel = Daemon::command(&daemon.dir, &["cancel", &job.to_string()])
+            .output()
+            .unwrap();
+        assert_eq!(cancel.status.code(), Some(0), "{cancel:?}");
+    });
+}
+
+#[test]
+fn sigint_ends_a_filter_that_prints_without_end() {
+    ends_an_endless_filter(|_, run, _| signal(run, libc::SIGINT));
+}
+
+#[test]
+fn sigterm_ends_a_filter_that_prints_without_end() {
+    ends_an_endless_filter(|_, run, _| signal(run, libc::SIGTERM));
+}
+
+#[test]
+fn a_caller_that_stalls_after_a_sigint_is_not_the_filters_failure() {
+    let daemon = Daemon::with_filter("exec cat");
+    let run = daemon.job("head -c 100000 /dev/zero").spawn().unwrap();
+    // The command has ended and the caller's pipe is full.
+    thread::sleep(Duration::from_secs(2));
+    signal(&run, libc::SIGINT);
+    // Longer than a filter gets after that.
+    thread::sleep(Duration::from_secs(7));
+    let out = run.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout == vec![0; 100_000], "{} bytes", out.stdout.len());
 }

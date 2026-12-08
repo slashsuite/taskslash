@@ -6,6 +6,7 @@
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::thread;
@@ -272,6 +273,49 @@ fn the_redactor_keeps_a_secret_from_a_targets_log_and_the_caller() {
         assert!(text.contains("[redacted]"), "{text}");
         assert!(!text.contains("b-test-out"), "{text}");
     }
+}
+
+#[test]
+fn a_closed_stdout_after_the_filter_failed_does_not_stop_a_target() {
+    let daemon = Scratch::new().daemon();
+    let scratch = &daemon.scratch;
+    filter::script(&scratch.dir, "early", "#!/bin/sh\nexit 0");
+    let (reader, closed) = std::io::pipe().unwrap();
+    drop(reader);
+    // Its own exit code is 1: it cannot write the summary.
+    scratch
+        .command(BIN, &["moon", "b:big"])
+        .env("TASKSLASH_FILTER", "early")
+        .env("PATH", filter::path(&scratch.dir))
+        .stdout(closed)
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    let history = scratch.taskslash(&["history", "fixture/b:big", "--json"]);
+    let history: Value = serde_json::from_slice(&history.stdout).unwrap();
+    assert_eq!(history["runs"][0]["exit_code"], 0, "{history}");
+}
+
+#[test]
+fn ctrl_c_ends_a_hung_filter_with_its_client() {
+    let daemon = Scratch::new().daemon();
+    let scratch = &daemon.scratch;
+    filter::script(&scratch.dir, "hangs", filter::HANGS);
+    let mut client = scratch
+        .command(BIN, &["moon", "b:hang"])
+        .env("TASKSLASH_FILTER", "hangs")
+        .env("PATH", filter::path(&scratch.dir))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let filters = filter::hanging(&scratch.dir);
+    let group = libc::pid_t::try_from(client.id()).unwrap();
+    // SAFETY: signals the group our own child leads; it is not reaped yet.
+    assert_eq!(unsafe { libc::kill(-group, libc::SIGINT) }, 0);
+    client.wait().unwrap();
+    filter::assert_gone(filters);
 }
 
 #[test]

@@ -4,11 +4,11 @@
 //! command, started before it. A filter reads raw bytes on stdin, writes what may be kept to
 //! stdout until stdin ends, then exits 0. The raw bytes are only ever in memory and in pipes.
 //!
-//! Failure is closed: when a filter ends early, exits non-zero or hangs once the command has ended,
-//! [`MARKER`] takes the place of the rest of its stream, which is read and dropped.
+//! Failure is closed: when a filter ends early, exits non-zero, or hangs or outlasts a stop once the
+//! command has ended, [`MARKER`] takes the place of the rest of its stream, which is read and dropped.
 
 use crate::Error;
-use crate::capture::{DRAIN, clear_signal_mask, write_log};
+use crate::capture::{DRAIN, Stop, clear_signal_mask, write_log};
 use crate::plugin;
 use std::env;
 use std::ffi::OsString;
@@ -23,7 +23,8 @@ use std::time::{Duration, Instant};
 
 /// What stands in the log and the caller's stream for the output a failed filter did not pass.
 const MARKER: &str = "[filter failed, output withheld]";
-/// How long a filter may neither take input nor give output once the command has ended.
+/// How long a filter may neither take input nor give output once the command has ended, and how long
+/// it gets in all once a stop was asked for too.
 const HUNG: Duration = Duration::from_secs(5);
 /// The first wait for something no file descriptor tells (a filter's last read, its exit). It
 /// doubles up to `DRAIN`.
@@ -54,7 +55,8 @@ impl Filter {
         }
     }
 
-    /// Starts `count` processes of the filter, one per output stream of a command.
+    /// Starts `count` processes of the filter, one per output stream of a command. Each is killed
+    /// when the calling thread ends, so call it on the thread that waits for the command.
     pub(crate) fn start(&self, count: usize) -> io::Result<Vec<Running>> {
         (0..count)
             .map(|_| self.start_one())
@@ -74,9 +76,23 @@ impl Filter {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .process_group(0);
+        let client = libc::pid_t::try_from(std::process::id()).unwrap_or(0);
         // SAFETY: the closure runs in the forked child before exec and only makes
         // async-signal-safe calls.
-        unsafe { command.pre_exec(clear_signal_mask) };
+        unsafe {
+            command.pre_exec(move || {
+                // A killed client cannot end its filters. The kernel sends this when the thread
+                // that forked ends, not the process.
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // The client died before the line above.
+                if libc::getppid() != client {
+                    return Err(io::Error::from_raw_os_error(libc::ECANCELED));
+                }
+                clear_signal_mask()
+            });
+        }
         let mut child = command.spawn()?;
         let running = Running {
             stdin: child.stdin.take(),
@@ -170,6 +186,8 @@ pub(crate) struct Stream {
     heard: Instant,
     /// The last time the filter took or gave something, or when the command's end was seen.
     moved: Instant,
+    /// When the command had ended and a stop was asked for: the filter has `HUNG` from here.
+    stopping: Option<Instant>,
     /// The last byte delivered.
     last: u8,
 }
@@ -184,8 +202,15 @@ impl Stream {
             pending: Vec::new(),
             heard: now,
             moved: now,
+            stopping: None,
             last: b'\n',
         }
+    }
+
+    /// Whether the filter, its command over, has had all the time it gets.
+    fn late(&self) -> bool {
+        let spent = |since: Instant| since.elapsed() >= HUNG;
+        self.filter.is_some() && (spent(self.moved) || self.stopping.is_some_and(spent))
     }
 
     fn over(&self) -> bool {
@@ -330,18 +355,26 @@ impl<D: FnMut(usize, &[u8]) -> bool> Out<'_, D> {
     }
 }
 
-/// Moves every filter's clock on by the time since `started`, which went to the log and the caller.
+/// Moves every filter's clocks on by the time since `started`, which went to the log and the caller.
+/// Of each such wait `DRAIN` still counts after a stop: a filter that prints faster than the caller
+/// reads spends all its time there, and would never run out of it.
 fn excuse(streams: &mut [Stream], started: Instant) {
     let spent = started.elapsed();
     for stream in streams {
         stream.moved += spent;
+        if let Some(stopping) = &mut stream.stopping {
+            *stopping += spent.saturating_sub(DRAIN);
+        }
     }
 }
 
 /// `capture::pump` with a filter on each output: the command's bytes go to `raw(index, chunk)` and
 /// the stream's filter, and what the filter gives goes into `log` and to `deliver(index, chunk)`,
 /// which returns false when its destination is gone. Returns when every output has ended (`done`
-/// and `DRAIN` as there) and every filter with it.
+/// and `DRAIN` as there) and every filter with it, which `stop` bounds once the command has ended.
+///
+/// Once a stream's filter has failed nothing is delivered, so `gone(index)` is asked instead, after
+/// each chunk dropped: true closes the source, as a failed `deliver` does.
 ///
 /// One thread does it all and only `log` and `deliver` can block it, so a filter that hangs is
 /// always timed.
@@ -349,8 +382,10 @@ pub(crate) fn pump(
     mut streams: Vec<Stream>,
     log: Option<&mut File>,
     done: &AtomicBool,
+    stop: &Stop,
     mut raw: impl FnMut(usize, &[u8]),
     deliver: impl FnMut(usize, &[u8]) -> bool,
+    gone: impl Fn(usize) -> bool,
 ) {
     let mut out = Out {
         log,
@@ -359,6 +394,7 @@ pub(crate) fn pump(
     };
     let mut buf = vec![0u8; 64 * 1024];
     let mut finished = false;
+    let mut stopping = false;
     let mut tick = TICK;
     while !streams.iter().all(Stream::over) {
         if !finished && done.load(Ordering::Acquire) {
@@ -366,6 +402,13 @@ pub(crate) fn pump(
             let now = Instant::now();
             for stream in &mut streams {
                 (stream.heard, stream.moved) = (now, now);
+            }
+        }
+        if finished && !stopping && stop.asked() {
+            stopping = true;
+            let now = Instant::now();
+            for stream in &mut streams {
+                stream.stopping = Some(now);
             }
         }
         let wait = if streams.iter().any(Stream::settling) {
@@ -405,6 +448,8 @@ pub(crate) fn pump(
                             raw(i, &buf[..n]);
                             if stream.filter.is_some() {
                                 stream.pending.extend_from_slice(&buf[..n]);
+                            } else if gone(i) {
+                                stream.source = None;
                             }
                         }
                         Err(e)
@@ -424,7 +469,7 @@ pub(crate) fn pump(
             }
             let fed = !ready.broken && (stream.pending.is_empty() || stream.feed().is_ok());
             let well = fed && stream.check();
-            if !well || (finished && stream.filter.is_some() && stream.moved.elapsed() >= HUNG) {
+            if !well || (finished && stream.late()) {
                 out.fail(&mut streams, i, &mut buf);
             }
         }

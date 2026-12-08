@@ -4,6 +4,42 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// A filter that hangs, and writes its pid to `pids` beside itself first.
+pub const HANGS: &str = "#!/bin/sh\necho $$ >> \"${0%/*}/pids\"\nexec sleep 600";
+
+/// The pids of the two [`HANGS`] filters of one command in `dir`, once both run.
+pub fn hanging(dir: &Path) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let pids = std::fs::read_to_string(dir.join("pids")).unwrap_or_default();
+        if pids.matches('\n').count() == 2 {
+            return pids.lines().map(str::to_owned).collect();
+        }
+        assert!(Instant::now() < deadline, "the filters never started");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Waits up to 5 s for every process of `pids` to be gone, or a zombie nobody has reaped yet.
+pub fn assert_gone(mut pids: Vec<String>) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        pids.retain(|pid| {
+            std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z "))
+        });
+        if pids.is_empty() {
+            return;
+        }
+        if Instant::now() >= deadline {
+            let _ = Command::new("kill").arg("-9").args(&pids).status();
+            panic!("filters still running after their client ended: {pids:?}");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
 
 /// Puts `taskslash-filter-<name>` with `body` in `dir`. A shell writes it: a child another test
 /// forks meanwhile would hold a file open for writing here, and running that file would fail.
