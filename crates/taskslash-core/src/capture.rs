@@ -8,7 +8,9 @@
 //! path SIGTSTP and SIGQUIT are too. On the pseudo-terminal path the caller's terminal is put back as
 //! it was when the command ends. On the pipe path the client's group, which a pager shares, keeps
 //! the terminal until the command asks for it, and gets it back when the command ends or stops
-//! (Ctrl-Z; on a pseudo-terminal the command's group is orphaned, so the kernel drops its stop).
+//! (Ctrl-Z; on a pseudo-terminal the command's group is orphaned, so the kernel drops its stop). When
+//! the client's own group is orphaned in the background, nothing can give the command the terminal
+//! it asks for, so it is hung up.
 
 use crate::filter::{self, Filter};
 use crate::phases::{self, Phases};
@@ -22,7 +24,7 @@ use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -212,6 +214,9 @@ fn held_signals(piped: bool) -> libc::sigset_t {
             }
             // A pager reading keys while the command has the terminal: it waits, not the client.
             libc::sigaddset(&raw mut set, libc::SIGTTIN);
+            // Still continues the client, and stays pending to show that it did.
+            libc::sigaddset(&raw mut set, libc::SIGCONT);
+            libc::sigaddset(&raw mut set, libc::SIGRTMIN());
         }
         libc::sigaddset(&raw mut set, libc::SIGWINCH);
         libc::sigaddset(&raw mut set, libc::SIGTTOU);
@@ -277,6 +282,8 @@ struct Forwarder {
     stop: Arc<Stop>,
     /// Counted up before and after each write to the caller: odd while one is under way.
     writes: AtomicU64,
+    /// Told when `Forwarding::settling` is over.
+    settled: Condvar,
 }
 
 #[derive(Default)]
@@ -289,6 +296,8 @@ struct Forwarding {
     ended: bool,
     /// A SIGTSTP came, and the client has not stopped since.
     suspended: bool,
+    /// [`Forwarder::settle`] waits for the signals that came before it.
+    settling: bool,
 }
 
 impl Forwarder {
@@ -297,8 +306,9 @@ impl Forwarder {
     fn start(master: Option<OwnedFd>, stop: &Arc<Stop>) -> Arc<Self> {
         let mut wanted = held_signals(master.is_none());
         hold(&wanted);
-        // SAFETY: removes two signals from a local, initialised set.
+        // SAFETY: removes signals from a local, initialised set.
         unsafe {
+            libc::sigdelset(&raw mut wanted, libc::SIGCONT);
             libc::sigdelset(&raw mut wanted, libc::SIGTTIN);
             libc::sigdelset(&raw mut wanted, libc::SIGTTOU);
         }
@@ -307,6 +317,7 @@ impl Forwarder {
             master,
             stop: Arc::clone(stop),
             writes: AtomicU64::new(0),
+            settled: Condvar::new(),
         });
         let waiting = Arc::clone(&forwarder);
         thread::spawn(move || waiting.wait_for_signals(&wanted));
@@ -336,6 +347,10 @@ impl Forwarder {
                 libc::SIGWINCH => self.resize(),
                 // The client's own, meant for the rest of its group.
                 libc::SIGTSTP if own => {}
+                signal if signal == libc::SIGRTMIN() => {
+                    self.state().settling = false;
+                    self.settled.notify_all();
+                }
                 1.. => self.forward(signal),
                 _ => self.suspend_if_held_up(&mut writes),
             }
@@ -354,6 +369,48 @@ impl Forwarder {
             drop(state);
             suspend(libc::SIGTSTP, false);
         }
+    }
+
+    /// Returns once every signal that came before is forwarded (pipe path only): the kernel hands
+    /// out pending signals lowest number first, so the client's own SIGRTMIN comes after them.
+    fn settle(&self) {
+        let mut state = self.state();
+        state.settling = true;
+        // SAFETY: signals this process, where only the forwarder's thread takes it.
+        unsafe { libc::kill(libc::getpid(), libc::SIGRTMIN()) };
+        while state.settling {
+            state = self
+                .settled
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// [`suspend`] for a command that asked for the terminal with `signal`. False when the kernel
+    /// dropped the stop. What came while the client was stopped is forwarded by then, so a SIGHUP
+    /// reaches the command before the SIGCONT that would have it ask again.
+    fn suspend_for_terminal(&self, signal: libc::c_int, group: bool) -> bool {
+        // A real stop ends with a SIGCONT, which stays pending unless a later stop signal removes it:
+        // a SIGTTIN or SIGTTOU then pends instead (an older one is cleared first), and a SIGTSTP
+        // sets `suspended`.
+        // SAFETY: fills local sets, takes signals this thread holds without waiting, and reads
+        // what is pending.
+        let continued = unsafe {
+            let mut asks = std::mem::zeroed::<libc::sigset_t>();
+            libc::sigemptyset(&raw mut asks);
+            libc::sigaddset(&raw mut asks, libc::SIGTTIN);
+            libc::sigaddset(&raw mut asks, libc::SIGTTOU);
+            let now = std::mem::zeroed::<libc::timespec>();
+            while libc::sigtimedwait(&raw const asks, std::ptr::null_mut(), &raw const now) > 0 {}
+            suspend(signal, group);
+            let mut pending = std::mem::zeroed::<libc::sigset_t>();
+            libc::sigpending(&raw mut pending);
+            [libc::SIGCONT, libc::SIGTTIN, libc::SIGTTOU]
+                .iter()
+                .any(|&signal| libc::sigismember(&raw const pending, signal) == 1)
+        };
+        self.settle();
+        continued || self.state().suspended
     }
 
     fn state(&self) -> MutexGuard<'_, Forwarding> {
@@ -964,8 +1021,11 @@ fn forward_input(to_master: OwnedFd) {
 
 /// Waits for `pid` to end. When it stops for want of the terminal, it gets it if the client's group
 /// has it. When it stops otherwise (Ctrl-Z), the client gives the terminal back and stops its own
-/// group the same way; when continued, it continues the command.
+/// group the same way; when continued, it continues the command. When the kernel drops the client's
+/// stop for want of the terminal (its group is orphaned), no shell can bring the run to the
+/// foreground: the command is hung up, and killed if it asks again.
 fn wait(pid: libc::pid_t, caller: &Caller, forwarder: &Forwarder) -> io::Result<ExitStatus> {
+    let mut hung_up = false;
     loop {
         let mut status = 0;
         // SAFETY: waits for our own child; `status` is written.
@@ -982,21 +1042,33 @@ fn wait(pid: libc::pid_t, caller: &Caller, forwarder: &Forwarder) -> io::Result<
             if caller.lend(signal, &forwarder.stop) {
                 continue;
             }
+            let tty = is_tty(libc::STDIN_FILENO);
+            let piped = forwarder.master.is_none();
+            let asks = piped && tty && matches!(signal, libc::SIGTTIN | libc::SIGTTOU);
+            if asks && hung_up {
+                // SAFETY: kills the command's group.
+                unsafe { libc::kill(-pid, libc::SIGKILL) };
+                continue;
+            }
             caller.give_back();
             // After a Ctrl-Z that came to the client the rest of its group has had it too. A second
             // SIGTSTP while less handles the first would stop less again after `fg`.
             let told = std::mem::take(&mut forwarder.state().suspended);
-            let piped = forwarder.master.is_none();
-            let tty = is_tty(libc::STDIN_FILENO);
             // Stops the client the way the command was stopped: its whole group (a shell's job)
             // under job control, else itself. It returns once continued.
-            if piped && (tty || signal == libc::SIGTSTP) {
+            if asks {
                 // Still asking for the terminal, so an outer `taskslash run` can lend it.
-                let stop = match signal {
-                    libc::SIGTTIN | libc::SIGTTOU if tty => signal,
-                    _ => libc::SIGTSTP,
-                };
-                suspend(stop, tty && !told);
+                if !forwarder.suspend_for_terminal(signal, !told) {
+                    hung_up = true;
+                    // Not eprintln!, which panics when nobody reads stderr any more.
+                    let _ = writeln!(
+                        io::stderr(),
+                        "taskslash: the command wanted the terminal, and nothing can bring this run to the foreground: hanging it up"
+                    );
+                    forwarder.forward(libc::SIGHUP);
+                }
+            } else if piped && (tty || signal == libc::SIGTSTP) {
+                suspend(libc::SIGTSTP, tty && !told);
             } else {
                 // SAFETY: signals the client's own group, or the client.
                 unsafe {

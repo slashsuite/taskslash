@@ -365,6 +365,67 @@ fn a_backgrounded_command_that_reads_the_terminal_gets_it_after_fg() {
     shell.answers();
 }
 
+/// Runs `command` (after `run --`) in the background of a live terminal, in a group whose parent has
+/// exited, so nothing can bring it to the foreground. It must end with `code` and leave no job, and
+/// its stderr must be the one line that says why.
+fn an_orphan_ends_with(code: &str, command: &str) {
+    let mut shell = Shell::start();
+    // Two jobs that never ran before would wait for each other.
+    shell.enter("ts true");
+    shell.see(PROMPT);
+    // The command asks for the terminal once the shell has it back.
+    shell.enter(&format!(
+        "( (\"$BIN\" run --name job -- {command}; echo $? >code) </dev/tty >out 2>err & )"
+    ));
+    shell.pid();
+    shell.answers();
+    fs::write(shell.dir.join("go"), "").unwrap();
+    let read =
+        |shell: &Shell, file: &str| fs::read_to_string(shell.dir.join(file)).unwrap_or_default();
+    shell.until("the orphaned run to end", |shell| {
+        read(shell, "code").ends_with('\n')
+    });
+    assert_eq!(read(&shell, "code").trim(), code);
+    assert_eq!(
+        read(&shell, "err"),
+        "taskslash: the command wanted the terminal, and nothing can bring this run to the foreground: hanging it up\n"
+    );
+    shell.until("no job to be left", |shell| {
+        shell.jobs() == serde_json::json!([])
+    });
+    let pid = shell.pid();
+    shell.until("the command to be gone", |_| {
+        fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| stat.contains(") Z "))
+    });
+    shell.answers();
+}
+
+#[test]
+fn an_orphaned_background_command_that_uses_the_terminal_is_hung_up() {
+    for asks in ["read x", "stty -echo"] {
+        an_orphan_ends_with(
+            "129",
+            &format!("sh -c 'echo $$ >pid; until [ -e go ]; do sleep 0.05; done; {asks}'"),
+        );
+    }
+}
+
+#[test]
+fn an_orphaned_background_command_that_ignores_the_hangup_is_killed() {
+    an_orphan_ends_with(
+        "137",
+        "sh -c 'trap \"\" HUP; echo $$ >pid; until [ -e go ]; do sleep 0.05; done; while :; do read x; done'",
+    );
+}
+
+#[test]
+fn an_orphaned_nested_run_whose_command_reads_the_terminal_is_hung_up() {
+    an_orphan_ends_with(
+        "129",
+        "\"$BIN\" run -- sh -c 'echo $$ >pid; until [ -e go ]; do sleep 0.05; done; read x'",
+    );
+}
+
 /// A password prompt as sudo and ssh write it, under `before`.
 fn asks_for_a_password(before: &str) {
     let mut shell = Shell::start();

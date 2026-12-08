@@ -1,13 +1,13 @@
 # TaskSlash facts
 
-Checked against main at dfc91cf on 2026-12-08.
+Checked against main at d411e91 on 2026-12-08.
 
 ## What it is
 TaskSlash stops builds and tests that start at the same time from overloading one computer: each one waits in a queue until your computer has capacity for it. It is early (alpha), version 0.1.0; `taskslash --version` also names the commit it was built from.
 
 ## Today
 - `daemon-queue`: A daemon, `taskslash daemon`, holds the queue and decides when each submitted job starts.
-- `run-command`: `taskslash run -- <command>` runs a command as a job, in your directory with your environment and terminal, and exits with the command's own exit code.
+- `run-command`: `taskslash run -- <command>` runs a command as a job, in your directory with your environment and terminal, and exits with the command's own exit code. With its output piped and a terminal on stdin, a background run that no shell can bring back to the foreground hangs its command up when that asks for the terminal.
 - `admission-by-capacity`: A job starts when its estimated CPU, memory and disk writes fit in the CPU, memory and disk writes the computer has free, and waits while the machine's CPU, memory or I/O pressure is over a set line. A job too big to ever fit starts when nothing else runs, and a job held only by load TaskSlash does not run starts after a set wait.
 - `learned-estimates`: The daemon estimates what a job will cost from the recorded runs of the same name (a `--name`, else the command's first two words, or a `sh -c` script's, past a leading `cd <dir> &&` and inside `env`, `nice` and `timeout`, with paths cut to their last part and at most 60 characters), and falls back to a default for its kind (test, typecheck, build, browser, command) until there is history.
 - `measured-runs`: With a systemd user session, each job runs in its own systemd scope and the daemon records its wall time, CPU, peak memory, disk writes and exit code in a SQLite database.
