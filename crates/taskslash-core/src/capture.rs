@@ -210,6 +210,8 @@ fn held_signals(piped: bool) -> libc::sigset_t {
             for signal in FORWARDED_PIPED {
                 libc::sigaddset(&raw mut set, signal);
             }
+            // A pager reading keys while the command has the terminal: it waits, not the client.
+            libc::sigaddset(&raw mut set, libc::SIGTTIN);
         }
         libc::sigaddset(&raw mut set, libc::SIGWINCH);
         libc::sigaddset(&raw mut set, libc::SIGTTOU);
@@ -245,23 +247,23 @@ fn hold(signals: &libc::sigset_t) {
     unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, signals, std::ptr::null_mut()) };
 }
 
-/// Stops the client with SIGTSTP, which the calling thread holds, and with `group` the rest of its
+/// Stops the client with `signal`, a stop the calling thread holds, and with `group` the rest of its
 /// process group, so a pager can put its screen back. Returns once continued, or at once in an
 /// orphaned group, where the kernel drops the stop.
-fn suspend(group: bool) {
+fn suspend(signal: libc::c_int, group: bool) {
     // SAFETY: fills a local set and changes this thread's mask. All of it is pending before the
-    // unblock: a SIGTSTP sent after it could come after the SIGCONT, and stop the client again. The
+    // unblock: one sent after it could come after the SIGCONT, and stop the client again. The
     // one to this thread is the one no other thread can take.
     unsafe {
-        let mut tstp = std::mem::zeroed::<libc::sigset_t>();
-        libc::sigemptyset(&raw mut tstp);
-        libc::sigaddset(&raw mut tstp, libc::SIGTSTP);
-        libc::pthread_kill(libc::pthread_self(), libc::SIGTSTP);
+        let mut stop = std::mem::zeroed::<libc::sigset_t>();
+        libc::sigemptyset(&raw mut stop);
+        libc::sigaddset(&raw mut stop, signal);
+        libc::pthread_kill(libc::pthread_self(), signal);
         if group {
-            libc::kill(0, libc::SIGTSTP);
+            libc::kill(0, signal);
         }
-        libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const tstp, std::ptr::null_mut());
-        hold(&tstp);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const stop, std::ptr::null_mut());
+        hold(&stop);
     }
 }
 
@@ -295,8 +297,11 @@ impl Forwarder {
     fn start(master: Option<OwnedFd>, stop: &Arc<Stop>) -> Arc<Self> {
         let mut wanted = held_signals(master.is_none());
         hold(&wanted);
-        // SAFETY: removes one signal from a local, initialised set.
-        unsafe { libc::sigdelset(&raw mut wanted, libc::SIGTTOU) };
+        // SAFETY: removes two signals from a local, initialised set.
+        unsafe {
+            libc::sigdelset(&raw mut wanted, libc::SIGTTIN);
+            libc::sigdelset(&raw mut wanted, libc::SIGTTOU);
+        }
         let forwarder = Arc::new(Self {
             state: Mutex::default(),
             master,
@@ -347,7 +352,7 @@ impl Forwarder {
         if state.suspended && state.ended && *writes % 2 == 1 && *writes == before {
             state.suspended = false;
             drop(state);
-            suspend(false);
+            suspend(libc::SIGTSTP, false);
         }
     }
 
@@ -986,7 +991,12 @@ fn wait(pid: libc::pid_t, caller: &Caller, forwarder: &Forwarder) -> io::Result<
             // Stops the client the way the command was stopped: its whole group (a shell's job)
             // under job control, else itself. It returns once continued.
             if piped && (tty || signal == libc::SIGTSTP) {
-                suspend(tty && !told);
+                // Still asking for the terminal, so an outer `taskslash run` can lend it.
+                let stop = match signal {
+                    libc::SIGTTIN | libc::SIGTTOU if tty => signal,
+                    _ => libc::SIGTSTP,
+                };
+                suspend(stop, tty && !told);
             } else {
                 // SAFETY: signals the client's own group, or the client.
                 unsafe {

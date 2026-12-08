@@ -313,6 +313,44 @@ fn a_command_that_reads_the_terminal_gets_it() {
 }
 
 #[test]
+fn a_command_of_a_nested_run_that_reads_the_terminal_gets_it() {
+    let mut shell = Shell::start();
+    // Two jobs that never ran before would wait for each other.
+    shell.enter("ts true");
+    shell.see(PROMPT);
+    shell.enter("ts \"$BIN\" run -- sh -c 'echo as$((1+1))k >&2; read x; echo \"got <$x>\"' | cat");
+    shell.see("as2k");
+    shell.enter("line");
+    shell.see("got <line>");
+    shell.see(PROMPT);
+    shell.answers();
+}
+
+#[test]
+fn a_key_for_a_pager_that_lost_the_terminal_does_not_stop_the_run() {
+    let mut shell = Shell::start();
+    // Not `ts`: the shell that runs a function is in less's group, and would stop with it.
+    shell.enter("\"$BIN\" run -- sh -c 'seq 1 100; until [ -e go ]; do sleep 0.05; done; stty -echo </dev/tty; echo >asked; until [ -e end ]; do sleep 0.05; done' | less");
+    shell.see("\n20");
+    fs::write(shell.dir.join("go"), "").unwrap();
+    shell.until("the command to have the terminal", |shell| {
+        shell.dir.join("asked").exists()
+    });
+    // The read less was waiting in takes the first; its next one is from the background.
+    for _ in 0..2 {
+        shell.press(" ");
+        thread::sleep(Duration::from_millis(300));
+    }
+    fs::write(shell.dir.join("end"), "").unwrap();
+    shell.until("the run to end", |shell| {
+        shell.jobs() == serde_json::json!([])
+    });
+    shell.press("q");
+    shell.see(PROMPT);
+    assert!(!shell.screen().contains("Stopped"), "{:?}", shell.screen());
+}
+
+#[test]
 fn a_backgrounded_command_that_reads_the_terminal_gets_it_after_fg() {
     let mut shell = Shell::start();
     shell.enter("ts sh -c 'echo $$ >pid; read x; echo \"got <$x>\"' | cat &");
@@ -372,7 +410,9 @@ fn a_program_that_stops_itself_after_it_was_given_the_terminal_goes_on() {
 fn ctrl_c_and_ctrl_backslash_end_a_command_that_never_reads_the_terminal() {
     for (key, code) in [("\x03", 130), ("\x1c", 131)] {
         let mut shell = Shell::start();
-        shell.enter("ulimit -c 0; ts sh -c 'echo $$ >pid; exec sleep 600' | (trap '' INT QUIT; cat); echo \"code <${PIPESTATUS[0]}>\"");
+        shell.enter(
+            "ulimit -c 0; ts sh -c 'echo $$ >pid; exec sleep 600' | (trap '' INT QUIT; cat)",
+        );
         shell.pid();
         shell.press(key);
         // An interrupted pipeline takes the rest of its line with it.
