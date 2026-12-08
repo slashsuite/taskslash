@@ -55,9 +55,13 @@ fn states(summary: &BTreeMap<String, (String, bool)>) -> BTreeMap<&str, &str> {
         .collect()
 }
 
-/// What a plain `moon run` reports per target it finished: a target with a finished line
-/// (`<target> (<time>, <hash>)`) passed, unless moon also says `Task <target> failed to run`.
-fn moon_states(out: &Output) -> BTreeMap<String, &'static str> {
+/// What a plain `moon run` in `workspace` says of each target it finished, from its run report. The
+/// printed lines add what the report lacks: when a failure stops moon, the report can leave out a
+/// target, or call it aborted, after moon printed that it finished. There a finished line
+/// (`<target> (<time>, <hash>)`) is a pass, unless moon also says `Task <target> failed to run`.
+/// The lines are not enough alone: moon leaves the time out for a task that took under 1 ms, and
+/// the line then reads like the one it prints at the start.
+fn moon_states(out: &Output, workspace: &Path) -> BTreeMap<String, &'static str> {
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -84,6 +88,20 @@ fn moon_states(out: &Output) -> BTreeMap<String, &'static str> {
         {
             states.insert(target.to_owned(), "fail");
         }
+    }
+    let report = fs::read(workspace.join(".moon/cache/runReport.json")).unwrap();
+    let report: Value = serde_json::from_slice(&report).unwrap();
+    for action in report["actions"].as_array().unwrap() {
+        if action["node"]["action"] != "run-task" {
+            continue;
+        }
+        let state = match action["status"].as_str() {
+            Some("passed") => "pass",
+            Some("failed") => "fail",
+            _ => continue,
+        };
+        let target = action["node"]["params"]["target"].as_str().unwrap();
+        states.insert(target.to_owned(), state);
     }
     states
 }
@@ -163,14 +181,18 @@ fn the_results_match_moon_run_on_a_fresh_copy() {
         .output()
         .unwrap();
     assert_eq!(theirs.status.code(), Some(1), "{theirs:?}");
-    let theirs_states = moon_states(&theirs);
+    let theirs_states = moon_states(&theirs, &fresh.workspace);
     assert_eq!(
         theirs_states.get("b:typecheck"),
         Some(&"fail"),
         "{theirs:?}"
     );
     for (target, state) in &theirs_states {
-        assert_eq!(states(&ours).get(target.as_str()), Some(state), "{target}");
+        assert_eq!(
+            states(&ours).get(target.as_str()),
+            Some(state),
+            "{target}: {theirs:?}"
+        );
     }
 
     let ours = daemon.scratch.taskslash(&["moon", ":test", "--force"]);
@@ -189,7 +211,7 @@ fn the_results_match_moon_run_on_a_fresh_copy() {
         .into_iter()
         .map(|(t, s)| (t.to_owned(), s))
         .collect();
-    assert_eq!(ours, moon_states(&theirs));
+    assert_eq!(ours, moon_states(&theirs, &fresh.workspace), "{theirs:?}");
 }
 
 #[test]
