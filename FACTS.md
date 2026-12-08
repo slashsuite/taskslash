@@ -1,6 +1,6 @@
 # TaskSlash facts
 
-Checked against main at 719edc1 on 2026-12-08.
+Checked against main at dfc91cf on 2026-12-08.
 
 ## What it is
 TaskSlash stops builds and tests that start at the same time from overloading one computer: each one waits in a queue until your computer has capacity for it. It is early (alpha), version 0.1.0; `taskslash --version` also names the commit it was built from.

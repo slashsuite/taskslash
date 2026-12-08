@@ -69,10 +69,17 @@ the whole output is still there afterwards: `taskslash logs --last 'bun run'`.
   sees a terminal and keeps its colours and progress bars. Its window size follows yours, and what
   you type reaches it. Your terminal is put back as it was when the command ends.
 - **Otherwise** (a pipe, a file, a background run), stdout and stderr stay separate: each goes to
-  your matching stream and into the log, so `> out 2> err` still splits them.
+  your matching stream and into the log, so `> out 2> err` still splits them. Your terminal stays
+  with your side of the pipe, so `taskslash run -- git log | less` pages. With your terminal on
+  stdin, a command that reads the keyboard or asks for a password gets the terminal when it asks,
+  and a pager in the same pipeline then waits until the command ends. Run under `timeout`, which
+  hides the asking, a command does not get the keyboard. A run in the background never takes the
+  terminal.
 - **Signals.** The command runs in a process group of its own. SIGINT, SIGTERM and SIGHUP sent to
   `taskslash run` (Ctrl-C included) are passed on to that group, so the command ends the way it
-  would have without TaskSlash, and the exit code is still its own.
+  would have without TaskSlash, and the exit code is still its own. With stdout piped, Ctrl-Z and
+  Ctrl-\ are passed on too. If your terminal closes and no SIGHUP comes, a running command goes on,
+  and the run ends when it does.
 
 `taskslash moon` does the same for each target: its stdout and stderr go to you and into that
 target's own log.
@@ -628,8 +635,10 @@ stdin ends, then exits 0. It should flush after every read, or prompts and progr
 - It is in a process group of its own, so a cancel, or Ctrl-C on `taskslash run`, does not stop it
   before the last output. Once the command has ended too, the filter gets 5 more seconds, even if it
   is still reading or printing; then it has failed. Time you take to read its output mostly does not
-  count. With a terminal on stdin, a Ctrl-C typed while the command runs goes to the command alone, so
-  press it again for the filter; Ctrl-Z does nothing while the filter finishes. Ctrl-C on `taskslash moon` ends the client and its filters at once.
+  count. With stdout piped, one Ctrl-C is for both: the command gets it, and the filter's 5 seconds
+  start when the command ends. While the command has the terminal (your stdout is one, or it asked
+  for the keyboard), Ctrl-C goes to the command alone, so press it again for the filter. Ctrl-Z does
+  not stop a filter that is finishing. Ctrl-C on `taskslash moon` ends the client and its filters at once.
 - When its client is killed, so is the filter, but not a process the filter itself started.
 - When stdout and stderr are two streams there are two filters, so the order between the two in the
   log can differ from the order they were written in.

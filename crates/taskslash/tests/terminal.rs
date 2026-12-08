@@ -1,0 +1,480 @@
+//! `taskslash run` with its stdout piped, typed into an interactive bash on a pseudo-terminal: who has
+//! the terminal, and what the keys do.
+
+use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+mod common;
+#[path = "common/pty.rs"]
+mod pty;
+
+const BIN: &str = env!("CARGO_BIN_EXE_taskslash");
+const PROMPT: &str = "ready> ";
+/// A filter that is still starting when the command has ended.
+const LATE: &str = "sleep 0.4; exec cat";
+
+/// An interactive bash on a terminal of its own, beside a daemon in a directory of its own, where
+/// `ts` is `taskslash run --name job --`. All of it is gone on drop.
+struct Shell {
+    dir: PathBuf,
+    daemon: Child,
+    bash: Child,
+    keys: Option<fs::File>,
+    screen: Arc<Mutex<Vec<u8>>>,
+    /// How much of the screen `see` is past.
+    seen: usize,
+}
+
+impl Shell {
+    fn start() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("tkt-{}-{n}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        common::write_machine(&dir.join("machine.json"), 0.0);
+        let command = |program: &str| {
+            let mut command = Command::new(program);
+            command
+                .current_dir(&dir)
+                .env("TASKSLASH_SOCKET", dir.join("d.sock"))
+                .env("TASKSLASH_DB", dir.join("runs.db"))
+                .env("TASKSLASH_FAKE_MACHINE", dir.join("machine.json"))
+                .env_remove("TASKSLASH_FILTER")
+                .env_remove("TASKSLASH_LOGS")
+                .env_remove("TASKSLASH_CLASS");
+            command
+        };
+        let daemon = command(BIN)
+            .arg("daemon")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the daemon starts");
+        let (master, slave) = pty::terminal();
+        let mut bash = command("bash");
+        bash.args(["--norc", "--noprofile", "-i"])
+            .env("PS1", PROMPT)
+            .env("TERM", "xterm")
+            .env("INPUTRC", "/dev/null")
+            .env("HISTFILE", "/dev/null")
+            .env("LC_ALL", "C")
+            .env("LINES", "24")
+            .env("COLUMNS", "200")
+            .env("BIN", BIN)
+            .env_remove("PROMPT_COMMAND")
+            .env_remove("LESS")
+            .env_remove("LESSOPEN")
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(slave);
+        // SAFETY: `own_terminal` only makes async-signal-safe calls.
+        unsafe { bash.pre_exec(pty::own_terminal) };
+        let spawned = bash.spawn().unwrap();
+        // It holds copies of the terminal.
+        drop(bash);
+        let keys = fs::File::from(master);
+        let mut reader = keys.try_clone().unwrap();
+        let screen = Arc::new(Mutex::new(Vec::new()));
+        let filling = Arc::downgrade(&screen);
+        thread::spawn(move || {
+            let mut buf = [0; 4096];
+            while let Ok(n @ 1..) = reader.read(&mut buf) {
+                let Some(screen) = filling.upgrade() else {
+                    return;
+                };
+                screen.lock().unwrap().extend_from_slice(&buf[..n]);
+            }
+        });
+        let mut shell = Self {
+            dir,
+            daemon,
+            bash: spawned,
+            keys: Some(keys),
+            screen,
+            seen: 0,
+        };
+        shell.until("the daemon to accept", |s| {
+            UnixStream::connect(s.dir.join("d.sock")).is_ok()
+        });
+        shell.see(PROMPT);
+        shell.enter("ts() { \"$BIN\" run --name job -- \"$@\"; }");
+        shell.see(PROMPT);
+        shell
+    }
+
+    /// A shell whose runs go through the filter `x`, a shell script with `body`.
+    fn with_filter(body: &str) -> Self {
+        let mut shell = Self::start();
+        let file = shell.dir.join("taskslash-filter-x");
+        // A shell writes it, so no child another test forks holds it open for writing.
+        let made = Command::new("sh")
+            .args([
+                "-c",
+                "printf '#!/bin/sh\\n%s\\n' \"$2\" >\"$1\" && chmod +x \"$1\"",
+                "sh",
+            ])
+            .arg(&file)
+            .arg(body)
+            .status();
+        assert!(made.unwrap().success());
+        shell.enter("export TASKSLASH_FILTER=x PATH=\"$PWD:$PATH\"");
+        shell.see(PROMPT);
+        shell
+    }
+
+    fn press(&mut self, keys: &str) {
+        self.keys
+            .as_mut()
+            .unwrap()
+            .write_all(keys.as_bytes())
+            .unwrap();
+    }
+
+    fn enter(&mut self, line: &str) {
+        self.press(&format!("{line}\r"));
+    }
+
+    fn screen(&self) -> String {
+        String::from_utf8_lossy(&self.screen.lock().unwrap()).into_owned()
+    }
+
+    /// Waits for `text` after what was seen before. A typed line is on the screen too, so the text
+    /// to wait for must not be in it.
+    fn see(&mut self, text: &str) {
+        self.until(&format!("{text:?}"), |shell| {
+            let screen = shell.screen.lock().unwrap();
+            let found = screen[shell.seen..]
+                .windows(text.len())
+                .position(|w| w == text.as_bytes());
+            drop(screen);
+            if let Some(at) = found {
+                shell.seen += at + text.len();
+            }
+            found.is_some()
+        });
+    }
+
+    fn until(&mut self, what: &str, mut holds: impl FnMut(&mut Self) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !holds(self) {
+            assert!(
+                Instant::now() < deadline,
+                "gave up waiting for {what}; the screen: {:?}",
+                self.screen()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The shell is at its prompt, has the terminal and echoes what is typed.
+    fn answers(&mut self) {
+        self.enter("echo an$((40+2))swer");
+        self.see("echo an$((40+2))swer");
+        self.see("an42swer");
+        self.see(PROMPT);
+    }
+
+    /// Ctrl-Z still stops a program of the shell's.
+    fn stops_a_sleep(&mut self) {
+        self.enter("sh -c 'echo up$((1+1)); exec sleep 30'");
+        self.see("up2");
+        self.press("\x1a");
+        self.see("Stopped");
+        self.see(PROMPT);
+    }
+
+    /// The pid the command wrote to the file `pid`.
+    fn pid(&mut self) -> String {
+        let file = self.dir.join("pid");
+        let read = || fs::read_to_string(&file).unwrap_or_default();
+        self.until("the command's pid", |_| read().ends_with('\n'));
+        read().trim().to_owned()
+    }
+
+    fn jobs(&self) -> serde_json::Value {
+        let out = Command::new(BIN)
+            .args(["status", "--json"])
+            .env("TASKSLASH_SOCKET", self.dir.join("d.sock"))
+            .output()
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["jobs"].clone()
+    }
+}
+
+impl Drop for Shell {
+    fn drop(&mut self) {
+        // The daemon stops what a killed run leaves, so the runs go first: every process in the
+        // shell's session.
+        let session = self.bash.id().to_string();
+        let _ = Command::new("pkill")
+            .args(["-KILL", "-s", &session])
+            .status();
+        let _ = self.bash.kill();
+        let _ = self.bash.wait();
+        let _ = self.daemon.kill();
+        let _ = self.daemon.wait();
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Whether process `pid` is stopped.
+fn stopped(pid: &str) -> bool {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    stat.contains(") T ")
+}
+
+#[test]
+fn a_backgrounded_run_leaves_the_terminal_to_the_shell() {
+    for mut shell in [Shell::start(), Shell::with_filter(LATE)] {
+        shell.enter("ts sh -c 'echo $$ >pid; until [ -e go ]; do sleep 0.05; done; echo do$((1+1))ne' | cat");
+        shell.pid();
+        shell.press("\x1a");
+        shell.see("Stopped");
+        shell.see(PROMPT);
+        shell.enter("bg");
+        shell.see(PROMPT);
+        shell.enter("touch go");
+        shell.see("do2ne");
+        shell.until("the run to end", |shell| {
+            shell.jobs() == serde_json::json!([])
+        });
+        shell.answers();
+    }
+}
+
+#[test]
+fn a_pager_shows_the_first_page_and_q_gives_the_prompt() {
+    for filter in [None, Some(LATE)] {
+        for (command, line) in [
+            ("seq 1 20000", "\n20"),
+            ("seq 1 100", "\n20"),
+            ("yes page", "page\r\npage"),
+        ] {
+            let mut shell = filter.map_or_else(Shell::start, Shell::with_filter);
+            shell.enter(&format!("ts sh -c '{command}' | less"));
+            shell.see(line);
+            shell.press("q");
+            shell.see(PROMPT);
+            shell.answers();
+            shell.stops_a_sleep();
+        }
+    }
+}
+
+#[test]
+fn ctrl_z_in_a_pager_stops_the_run_before_and_after_the_command_ends() {
+    // A command that never ends, and one that has ended with more than the pager's pipe holds (64 KiB)
+    // still to show, but no more than the command's own pipe takes as well.
+    for (filter, command) in [
+        (None, "yes page"),
+        (None, "yes page | head -c 100000; echo >over"),
+        (Some("exec cat"), "yes page | head -c 100000; echo >over"),
+    ] {
+        let mut shell = filter.map_or_else(Shell::start, Shell::with_filter);
+        shell.enter(&format!("ts sh -c '{command}' | less"));
+        shell.see("page\r\npage");
+        if command.contains("over") {
+            shell.until("the command to end", |shell| {
+                shell.dir.join("over").exists()
+            });
+            // The client takes a moment to see that too.
+            thread::sleep(Duration::from_millis(300));
+        }
+        shell.press("\x1a");
+        shell.see("Stopped");
+        shell.see(PROMPT);
+        shell.enter("fg");
+        shell.see("page\r\npage");
+        shell.press("q");
+        shell.see(PROMPT);
+        shell.answers();
+    }
+}
+
+#[test]
+fn a_command_that_reads_the_terminal_gets_it() {
+    let mut shell = Shell::start();
+    shell.enter("ts sh -c 'echo as$((1+1))k >&2; read x; echo \"got <$x>\"' | cat");
+    shell.see("as2k");
+    shell.enter("line");
+    shell.see("got <line>");
+    shell.see(PROMPT);
+    shell.answers();
+    shell.stops_a_sleep();
+}
+
+#[test]
+fn a_command_of_a_nested_run_that_reads_the_terminal_gets_it() {
+    let mut shell = Shell::start();
+    // Two jobs that never ran before would wait for each other.
+    shell.enter("ts true");
+    shell.see(PROMPT);
+    shell.enter("ts \"$BIN\" run -- sh -c 'echo as$((1+1))k >&2; read x; echo \"got <$x>\"' | cat");
+    shell.see("as2k");
+    shell.enter("line");
+    shell.see("got <line>");
+    shell.see(PROMPT);
+    shell.answers();
+}
+
+#[test]
+fn a_key_for_a_pager_that_lost_the_terminal_does_not_stop_the_run() {
+    let mut shell = Shell::start();
+    // Not `ts`: the shell that runs a function is in less's group, and would stop with it.
+    shell.enter("\"$BIN\" run -- sh -c 'seq 1 100; until [ -e go ]; do sleep 0.05; done; stty -echo </dev/tty; echo >asked; until [ -e end ]; do sleep 0.05; done' | less");
+    shell.see("\n20");
+    fs::write(shell.dir.join("go"), "").unwrap();
+    shell.until("the command to have the terminal", |shell| {
+        shell.dir.join("asked").exists()
+    });
+    // The read less was waiting in takes the first; its next one is from the background.
+    for _ in 0..2 {
+        shell.press(" ");
+        thread::sleep(Duration::from_millis(300));
+    }
+    fs::write(shell.dir.join("end"), "").unwrap();
+    shell.until("the run to end", |shell| {
+        shell.jobs() == serde_json::json!([])
+    });
+    shell.press("q");
+    shell.see(PROMPT);
+    assert!(!shell.screen().contains("Stopped"), "{:?}", shell.screen());
+}
+
+#[test]
+fn a_backgrounded_command_that_reads_the_terminal_gets_it_after_fg() {
+    let mut shell = Shell::start();
+    shell.enter("ts sh -c 'echo $$ >pid; read x; echo \"got <$x>\"' | cat &");
+    let pid = shell.pid();
+    shell.until("the command to stop", |_| stopped(&pid));
+    shell.answers();
+    shell.enter("fg");
+    shell.until("the command to go on", |_| !stopped(&pid));
+    shell.enter("line");
+    shell.see("got <line>");
+    shell.see(PROMPT);
+    shell.answers();
+}
+
+/// A password prompt as sudo and ssh write it, under `before`.
+fn asks_for_a_password(before: &str) {
+    let mut shell = Shell::start();
+    fs::write(
+        shell.dir.join("ask"),
+        format!(
+            "{before}
+stty -echo </dev/tty
+printf 'Password: ' >/dev/tty
+read x </dev/tty
+stty echo </dev/tty
+echo \"got $x\" | tr a-z A-Z"
+        ),
+    )
+    .unwrap();
+    shell.enter("ts sh -c 'bash ask; exit' | cat");
+    shell.see("Password: ");
+    let from = shell.seen;
+    shell.enter("hunter");
+    shell.see("GOT HUNTER");
+    shell.see(PROMPT);
+    let screen = shell.screen()[from..].to_owned();
+    assert!(
+        !screen.contains("hunter") && !screen.contains("Stopped"),
+        "{screen:?}"
+    );
+    shell.answers();
+}
+
+#[test]
+fn a_password_prompt_is_shown_and_read_without_echo() {
+    asks_for_a_password("");
+}
+
+#[test]
+fn a_program_that_stops_itself_after_it_was_given_the_terminal_goes_on() {
+    // sudo and ssh catch the signal and then stop themselves with it, which can come after the
+    // terminal was handed over. Here it always does: bash runs the trap once stty has ended.
+    asks_for_a_password("trap 'trap - TTOU; kill -TTOU $$' TTOU");
+}
+
+#[test]
+fn ctrl_c_and_ctrl_backslash_end_a_command_that_never_reads_the_terminal() {
+    for (key, code) in [("\x03", 130), ("\x1c", 131)] {
+        let mut shell = Shell::start();
+        shell.enter(
+            "ulimit -c 0; ts sh -c 'echo $$ >pid; exec sleep 600' | (trap '' INT QUIT; cat)",
+        );
+        shell.pid();
+        shell.press(key);
+        // An interrupted pipeline takes the rest of its line with it.
+        shell.see(PROMPT);
+        shell.enter("\"$BIN\" history job --json | tr -d ' \\n' | grep -o 'exit_code\":[0-9]*'");
+        shell.see(&format!("exit_code\":{code}"));
+        shell.see(PROMPT);
+        shell.answers();
+    }
+}
+
+#[test]
+fn ctrl_z_stops_the_command_and_fg_continues_it() {
+    let mut shell = Shell::start();
+    // Also with a stdin that is not the terminal.
+    for stdin in ["", "</dev/null"] {
+        let _ = fs::remove_file(shell.dir.join("pid"));
+        shell.enter(&format!(
+            "ts sh -c 'echo $$ >pid; exec sleep 600' {stdin} | cat"
+        ));
+        let pid = shell.pid();
+        for _ in 0..2 {
+            shell.press("\x1a");
+            shell.see("Stopped");
+            shell.see(PROMPT);
+            assert!(stopped(&pid));
+            shell.enter("fg");
+            shell.until("the command to go on", |_| !stopped(&pid));
+        }
+        shell.press("\x03");
+        shell.see(PROMPT);
+        shell.answers();
+    }
+}
+
+#[test]
+fn a_run_whose_terminal_closes_without_a_sighup_ends_with_its_command() {
+    for to in ["| cat", ""] {
+        let mut shell = Shell::start();
+        shell.enter(&format!(
+            "ts sh -c 'echo $$ >pid; until [ -e go ]; do sleep 0.05; done; echo end' {to} &"
+        ));
+        let pid = shell.pid();
+        shell.see(PROMPT);
+        // Killed, the shell hangs up the terminal and sends its background job nothing.
+        shell.bash.kill().unwrap();
+        shell.bash.wait().unwrap();
+        shell.keys = None;
+        thread::sleep(Duration::from_millis(500));
+        assert!(!stopped(&pid), "the command goes on");
+        assert_ne!(shell.jobs(), serde_json::json!([]));
+        fs::write(shell.dir.join("go"), "").unwrap();
+        shell.until("the run to end", |shell| {
+            shell.jobs() == serde_json::json!([])
+        });
+        let session = shell.bash.id().to_string();
+        shell.until("the client to exit", |_| {
+            let left = Command::new("pgrep")
+                .args(["-s", &session])
+                .output()
+                .unwrap();
+            left.stdout.is_empty()
+        });
+    }
+}
