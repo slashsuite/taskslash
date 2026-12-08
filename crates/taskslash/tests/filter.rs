@@ -5,7 +5,7 @@
 use serde_json::Value;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 mod common;
 #[path = "common/filter.rs"]
 mod filter;
+#[path = "common/pty.rs"]
+mod pty;
 
 const BIN: &str = env!("CARGO_BIN_EXE_taskslash");
 const MARKER: &str = "[filter failed, output withheld]";
@@ -151,29 +153,10 @@ fn signal(run: &Child, signal: libc::c_int) {
     assert_eq!(sent, 0);
 }
 
-/// A new pseudo-terminal: (master, slave).
-fn terminal() -> (OwnedFd, OwnedFd) {
-    let (mut master, mut slave) = (-1, -1);
-    let none = std::ptr::null_mut();
-    // SAFETY: openpty writes two fds; null settings and size take the defaults.
-    let ok = unsafe {
-        libc::openpty(
-            &raw mut master,
-            &raw mut slave,
-            none,
-            none.cast(),
-            none.cast(),
-        )
-    };
-    assert_eq!(ok, 0, "openpty");
-    // SAFETY: two fresh fds nothing else owns.
-    unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) }
-}
-
 /// Runs `command` with a pseudo-terminal as its stdout and stderr: its exit code and what the
 /// terminal got.
 fn on_terminal(mut command: Command) -> (Option<i32>, String) {
-    let (master, slave) = terminal();
+    let (master, slave) = pty::terminal();
     command.stdout(slave.try_clone().unwrap()).stderr(slave);
     let reading = thread::spawn(move || {
         let mut seen = Vec::new();
@@ -480,7 +463,7 @@ struct Typed {
 impl Typed {
     /// Starts `run`; `piped` sends its stdout elsewhere. A key that stops it ends the shell with 148.
     fn start(run: &Command, piped: bool) -> Self {
-        let (master, slave) = terminal();
+        let (master, slave) = pty::terminal();
         // Job control: a group with no shell beside it in its session cannot be stopped by a key.
         let mut command = Command::new("bash");
         command
@@ -500,16 +483,8 @@ impl Typed {
         if piped {
             command.stdout(Stdio::null());
         }
-        // SAFETY: setsid and ioctl are async-signal-safe; they make the terminal on stdin the
-        // shell's own, so a key typed there signals its foreground job.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        // SAFETY: `own_terminal` only makes async-signal-safe calls.
+        unsafe { command.pre_exec(pty::own_terminal) };
         let keys = fs::File::from(master);
         let modes = modes(&keys);
         let shell = command.spawn().unwrap();

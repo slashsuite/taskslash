@@ -4,9 +4,11 @@
 //! colours and progress bars stay), its window size following the caller's and the caller's stdin
 //! forwarded to it when stdin is a terminal too; otherwise on two pipes, stdout and stderr each
 //! copied to the caller's matching stream. Either way the command is in a process group of its
-//! own, and SIGINT, SIGTERM and SIGHUP sent to the client are forwarded to that group. The caller's
-//! terminal is put back as it was when the command ends, and when it is stopped (Ctrl-Z, on the
-//! pipe path: on a pseudo-terminal the command's group is orphaned, so the kernel drops its stop).
+//! own, and SIGINT, SIGTERM and SIGHUP sent to the client are forwarded to that group; on the pipe
+//! path SIGTSTP and SIGQUIT are too. On the pseudo-terminal path the caller's terminal is put back as
+//! it was when the command ends. On the pipe path the client's group, which a pager shares, keeps
+//! the terminal until the command asks for it, and gets it back when the command ends or stops
+//! (Ctrl-Z; on a pseudo-terminal the command's group is orphaned, so the kernel drops its stop).
 
 use crate::filter::{self, Filter};
 use crate::phases::{self, Phases};
@@ -18,9 +20,9 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -28,6 +30,10 @@ use std::time::Duration;
 pub(crate) const DRAIN: Duration = Duration::from_millis(100);
 /// The signals the client forwards to the command's process group.
 const FORWARDED: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+/// The ones it forwards on the pipe path as well, where a key signals the client's group.
+const FORWARDED_PIPED: [libc::c_int; 2] = [libc::SIGTSTP, libc::SIGQUIT];
+/// When a command given the terminal is continued again, each after the one before.
+const NUDGES: [Duration; 2] = [Duration::from_millis(50), Duration::from_millis(500)];
 
 /// Opens (creating it, mode 0600, and its directory, mode 0700) the log at `path` for appending.
 /// A log that cannot be opened costs a warning, not the job.
@@ -190,14 +196,20 @@ fn errno<T>(result: libc::c_int, value: T) -> io::Result<T> {
 }
 
 /// The signals the client keeps for itself while a command runs: the forwarded ones, SIGWINCH,
-/// and SIGTTOU (so handing the terminal back and forth never stops the client).
-fn held_signals() -> libc::sigset_t {
+/// and SIGTTOU (so handing the terminal back and forth never stops the client). `piped` adds the
+/// pipe path's.
+fn held_signals(piped: bool) -> libc::sigset_t {
     // SAFETY: sigemptyset and sigaddset initialise and fill a local set.
     unsafe {
         let mut set = std::mem::zeroed::<libc::sigset_t>();
         libc::sigemptyset(&raw mut set);
         for signal in FORWARDED {
             libc::sigaddset(&raw mut set, signal);
+        }
+        if piped {
+            for signal in FORWARDED_PIPED {
+                libc::sigaddset(&raw mut set, signal);
+            }
         }
         libc::sigaddset(&raw mut set, libc::SIGWINCH);
         libc::sigaddset(&raw mut set, libc::SIGTTOU);
@@ -221,75 +233,164 @@ pub(crate) fn clear_signal_mask() -> io::Result<()> {
 
 /// Blocks the signals the client keeps for itself in the calling thread, so one sent to the client
 /// never lands on a thread of its own that does not forward it (it would take the default action).
-/// A thread started before `run` calls this first.
+/// A thread started before `run` calls this first. It holds the pipe path's too: on the other
+/// path the main thread still takes those.
 pub(crate) fn hold_signals() {
-    let held = held_signals();
-    // SAFETY: `held` is an initialised set; the old mask is not wanted.
-    unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &raw const held, std::ptr::null_mut()) };
+    hold(&held_signals(true));
+}
+
+/// Blocks `signals` in the calling thread.
+fn hold(signals: &libc::sigset_t) {
+    // SAFETY: `signals` is an initialised set; the old mask is not wanted.
+    unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, signals, std::ptr::null_mut()) };
+}
+
+/// Stops the client with SIGTSTP, which the calling thread holds, and with `group` the rest of its
+/// process group, so a pager can put its screen back. Returns once continued, or at once in an
+/// orphaned group, where the kernel drops the stop.
+fn suspend(group: bool) {
+    // SAFETY: fills a local set and changes this thread's mask. All of it is pending before the
+    // unblock: a SIGTSTP sent after it could come after the SIGCONT, and stop the client again. The
+    // one to this thread is the one no other thread can take.
+    unsafe {
+        let mut tstp = std::mem::zeroed::<libc::sigset_t>();
+        libc::sigemptyset(&raw mut tstp);
+        libc::sigaddset(&raw mut tstp, libc::SIGTSTP);
+        libc::pthread_kill(libc::pthread_self(), libc::SIGTSTP);
+        if group {
+            libc::kill(0, libc::SIGTSTP);
+        }
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const tstp, std::ptr::null_mut());
+        hold(&tstp);
+    }
 }
 
 /// Forwards the signals the client receives to the command's process group, once there is one
 /// (a signal that comes first waits for it), and the caller's window size to the pseudo-terminal.
 struct Forwarder {
-    state: Mutex<(Option<libc::pid_t>, Vec<libc::c_int>)>,
+    state: Mutex<Forwarding>,
     /// A copy of the pseudo-terminal's master of its own, so a late SIGWINCH never meets a closed fd.
     master: Option<OwnedFd>,
-    /// Told of each signal, which asks for a stop as a cancel does.
+    /// Told of each signal but SIGTSTP, which asks for a stop as a cancel does.
     stop: Arc<Stop>,
+    /// Counted up before and after each write to the caller: odd while one is under way.
+    writes: AtomicU64,
+}
+
+#[derive(Default)]
+struct Forwarding {
+    /// The command's process group, once it started.
+    group: Option<libc::pid_t>,
+    /// The signals that came before it did.
+    early: Vec<libc::c_int>,
+    /// The command has ended.
+    ended: bool,
+    /// A SIGTSTP came, and the client has not stopped since.
+    suspended: bool,
 }
 
 impl Forwarder {
     /// Blocks the held signals in this thread (every thread it starts after inherits that) and
     /// starts the thread that waits for them. It lives until the process exits.
     fn start(master: Option<OwnedFd>, stop: &Arc<Stop>) -> Arc<Self> {
-        hold_signals();
-        let held = held_signals();
+        let mut wanted = held_signals(master.is_none());
+        hold(&wanted);
+        // SAFETY: removes one signal from a local, initialised set.
+        unsafe { libc::sigdelset(&raw mut wanted, libc::SIGTTOU) };
         let forwarder = Arc::new(Self {
-            state: Mutex::new((None, Vec::new())),
+            state: Mutex::default(),
             master,
             stop: Arc::clone(stop),
+            writes: AtomicU64::new(0),
         });
         let waiting = Arc::clone(&forwarder);
-        thread::spawn(move || {
-            let mut wanted = held;
-            // SAFETY: removes one signal from a local, initialised set.
-            unsafe { libc::sigdelset(&raw mut wanted, libc::SIGTTOU) };
-            loop {
-                let mut signal = 0;
-                // SAFETY: `wanted` is initialised and blocked in every thread; `signal` is written.
-                if unsafe { libc::sigwait(&raw const wanted, &raw mut signal) } != 0 {
-                    continue;
-                }
-                if signal == libc::SIGWINCH {
-                    waiting.resize();
-                } else {
-                    waiting.forward(signal);
-                }
-            }
-        });
+        thread::spawn(move || waiting.wait_for_signals(&wanted));
         forwarder
     }
 
+    fn wait_for_signals(&self, wanted: &libc::sigset_t) {
+        let tick = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: DRAIN.subsec_nanos().into(),
+        };
+        let mut writes = 0;
+        loop {
+            let timeout = if self.state().suspended {
+                &raw const tick
+            } else {
+                std::ptr::null()
+            };
+            // SAFETY: `wanted` is initialised and blocked in every thread; `info` is written before
+            // it is read; only a signal sent by a process has the pid asked for, 0 for a key's.
+            let (signal, own) = unsafe {
+                let mut info = std::mem::zeroed::<libc::siginfo_t>();
+                let signal = libc::sigtimedwait(wanted, &raw mut info, timeout);
+                (signal, signal > 0 && info.si_pid() == libc::getpid())
+            };
+            match signal {
+                libc::SIGWINCH => self.resize(),
+                // The client's own, meant for the rest of its group.
+                libc::SIGTSTP if own => {}
+                1.. => self.forward(signal),
+                _ => self.suspend_if_held_up(&mut writes),
+            }
+        }
+    }
+
+    /// After a Ctrl-Z that found the command over, the client goes on, so its filter can finish. But
+    /// once a write to the caller has been stuck for a tick (`writes` is the count at the last one),
+    /// the same Ctrl-Z may have stopped the pager that has to read it: then the client stops too, or
+    /// the shell would never get its terminal back.
+    fn suspend_if_held_up(&self, writes: &mut u64) {
+        let before = std::mem::replace(writes, self.writes.load(Ordering::Acquire));
+        let mut state = self.state();
+        if state.suspended && state.ended && *writes % 2 == 1 && *writes == before {
+            state.suspended = false;
+            drop(state);
+            suspend(false);
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, Forwarding> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn forward(&self, signal: libc::c_int) {
-        self.stop.ask();
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        match state.0 {
+        let mut state = self.state();
+        if signal == libc::SIGTSTP {
+            state.suspended = true;
+        }
+        if state.ended && FORWARDED_PIPED.contains(&signal) {
+            return;
+        }
+        if signal != libc::SIGTSTP {
+            self.stop.ask();
+        }
+        match state.group {
             // SAFETY: kill with a negative pid signals that process group; a gone group is ESRCH.
             Some(group) => unsafe {
                 libc::kill(-group, signal);
             },
-            None => state.1.push(signal),
+            None => state.early.push(signal),
         }
     }
 
     /// The command started as process group `group`: it gets any signal that came first.
     fn started(&self, group: libc::pid_t) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.0 = Some(group);
-        for signal in state.1.drain(..) {
+        let mut state = self.state();
+        state.group = Some(group);
+        for signal in state.early.drain(..) {
             // SAFETY: as in `forward`.
             unsafe { libc::kill(-group, signal) };
         }
+    }
+
+    /// Writes `chunk` to the caller's `sink`; false when it is gone.
+    fn deliver(&self, sink: RawFd, chunk: &[u8]) -> bool {
+        self.writes.fetch_add(1, Ordering::AcqRel);
+        let written = write_fd(sink, chunk).is_ok();
+        self.writes.fetch_add(1, Ordering::AcqRel);
+        written
     }
 
     fn resize(&self) {
@@ -577,21 +678,16 @@ fn termios(fd: RawFd) -> Option<libc::termios> {
     }
 }
 
-/// The keys that do nothing while a filter finishes: Ctrl-Z and Ctrl-\.
-const DRAIN_OFF: [usize; 2] = [libc::VSUSP, libc::VQUIT];
-
 /// The caller's terminal as the client found it, and what it changes while the command runs:
 /// raw mode on stdin (the pseudo-terminal path, so each key goes to the command's terminal), or
-/// the terminal's foreground handed to the command's group (the pipe path with a terminal on stdin,
-/// so the command may read it). With a filter, [`Caller::drain`] comes between the command's end and
-/// the filter's. `Drop` puts it back.
+/// its foreground, lent to the command's group when that asks for it (the pipe path with a terminal
+/// on stdin, whose modes are left alone: a pager may save them or set its own). With a filter,
+/// [`Caller::drain`] comes between the command's end and the filter's. `Drop` puts it back.
 struct Caller {
     saved: Option<libc::termios>,
     raw: bool,
-    handoff: bool,
+    lends: bool,
     group: Option<libc::pid_t>,
-    /// Whether `drain` changed the terminal's keys.
-    draining: bool,
 }
 
 impl Caller {
@@ -602,12 +698,16 @@ impl Caller {
             && unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) == libc::getpgrp() }
     }
 
-    /// Takes over the terminal: raw mode when `raw`, the foreground to `group` when `handoff`.
+    /// Whether the command's group is the foreground of a terminal the client may lend.
+    fn lent(&self) -> bool {
+        // SAFETY: tcgetpgrp only reads; a closed terminal is -1.
+        self.lends && self.group == Some(unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) })
+    }
+
+    /// Raw mode, on the pseudo-terminal path.
     fn take(&self) {
-        if !Self::in_foreground() {
-            return;
-        }
         if self.raw
+            && Self::in_foreground()
             && let Some(saved) = self.saved
         {
             let mut raw = saved;
@@ -617,63 +717,76 @@ impl Caller {
                 libc::tcsetattr(libc::STDIN_FILENO, libc::TCSADRAIN, &raw const raw);
             }
         }
-        if self.handoff
-            && let Some(group) = self.group
-        {
-            // SAFETY: SIGTTOU is blocked, so this never stops the client.
-            unsafe { libc::tcsetpgrp(libc::STDIN_FILENO, group) };
-        }
     }
 
-    /// The command has ended and its filter has not: a typed Ctrl-C now signals the client, while
-    /// Ctrl-Z and Ctrl-\ still do nothing. The rest of raw mode stays, for the output still to come.
-    fn drain(&mut self) {
-        // SAFETY: as in `take`. Only a terminal the client or its command has is changed.
-        unsafe {
-            if self.handoff && self.group == Some(libc::tcgetpgrp(libc::STDIN_FILENO)) {
-                libc::tcsetpgrp(libc::STDIN_FILENO, libc::getpgrp());
-            }
-            if (self.raw || self.handoff)
-                && Self::in_foreground()
-                && let Some(mut modes) = termios(libc::STDIN_FILENO)
-            {
-                if self.raw {
-                    // NOFLSH: the Ctrl-C does not discard output the terminal has yet to show.
-                    modes.c_lflag |= libc::ISIG | libc::NOFLSH;
+    /// The command was stopped by `signal`. When that was for using the terminal from the
+    /// background, and the client's group has it, the command's group gets it and goes on: true.
+    fn lend(&self, signal: libc::c_int, stop: &Arc<Stop>) -> bool {
+        let Some(group) = self.group else {
+            return false;
+        };
+        if !self.lends || !matches!(signal, libc::SIGTTIN | libc::SIGTTOU) {
+            return false;
+        }
+        // SAFETY: SIGTTOU is blocked, so this never stops the client.
+        if Self::in_foreground() && unsafe { libc::tcsetpgrp(libc::STDIN_FILENO, group) } < 0 {
+            return false;
+        }
+        // Already lent when a second process of the command's asked just before it was.
+        if !self.lent() {
+            return false;
+        }
+        // SAFETY: continues the command's group.
+        unsafe { libc::kill(-group, libc::SIGCONT) };
+        // sudo and ssh catch the signal, tidy up and then stop themselves with it. Under a parent
+        // that stopped at once, that can come after the SIGCONT, and nothing would tell the client.
+        let stop = Arc::clone(stop);
+        thread::spawn(move || {
+            for nudge in NUDGES {
+                thread::sleep(nudge);
+                // SAFETY: tcgetpgrp only reads.
+                if unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) } != group {
+                    return;
                 }
-                for key in DRAIN_OFF {
-                    modes.c_cc[key] = libc::_POSIX_VDISABLE;
-                }
-                // Not TCSADRAIN, which would wait for a caller that is slow to read.
-                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw const modes);
-                self.draining = true;
+                let state = stop.state.lock().unwrap_or_else(PoisonError::into_inner);
+                state.signal(libc::SIGCONT);
             }
+        });
+        true
+    }
+
+    /// Takes a lent terminal back for the client's group; false when the command does not have it.
+    fn reclaim(&self) -> bool {
+        // SAFETY: as in `lend`.
+        self.lent() && unsafe { libc::tcsetpgrp(libc::STDIN_FILENO, libc::getpgrp()) == 0 }
+    }
+
+    /// The command has ended and its filter has not: on the pseudo-terminal path, a typed Ctrl-C now
+    /// signals the client, while Ctrl-Z and Ctrl-\ still do nothing. The rest of raw mode stays, for
+    /// the output still to come.
+    fn drain(&self) {
+        if self.raw
+            && Self::in_foreground()
+            && let Some(mut modes) = termios(libc::STDIN_FILENO)
+        {
+            // NOFLSH: the Ctrl-C does not discard output the terminal has yet to show.
+            modes.c_lflag |= libc::ISIG | libc::NOFLSH;
+            for key in [libc::VSUSP, libc::VQUIT] {
+                modes.c_cc[key] = libc::_POSIX_VDISABLE;
+            }
+            // SAFETY: as in `take`. Not TCSADRAIN, which would wait for a caller slow to read.
+            unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw const modes) };
         }
     }
 
     /// Puts the terminal back as it was found.
     fn give_back(&self) {
-        // SAFETY: as in `take`; restoring a saved termios and the client's own group.
-        unsafe {
-            // Only the keys: a pager the output is piped to may have set modes of its own.
-            if self.handoff
-                && self.draining
-                && let Some(saved) = self.saved
-                && let Some(mut modes) = termios(libc::STDIN_FILENO)
-            {
-                for key in DRAIN_OFF {
-                    modes.c_cc[key] = saved.c_cc[key];
-                }
-                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw const modes);
-            }
-            if self.handoff && self.group.is_some() {
-                libc::tcsetpgrp(libc::STDIN_FILENO, libc::getpgrp());
-            }
-            if self.raw
-                && let Some(saved) = self.saved
-            {
-                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSADRAIN, &raw const saved);
-            }
+        self.reclaim();
+        if self.raw
+            && let Some(saved) = self.saved
+        {
+            // SAFETY: as in `take`; restoring a saved termios.
+            unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSADRAIN, &raw const saved) };
         }
     }
 }
@@ -699,9 +812,8 @@ pub(crate) fn run(
     let mut caller = Caller {
         saved: termios(libc::STDIN_FILENO),
         raw: pty && stdin_tty,
-        handoff: !pty && Caller::in_foreground(),
+        lends: !pty && stdin_tty,
         group: None,
-        draining: false,
     };
     let mut sources = Vec::new();
     // Where each source's bytes go: an fd of the caller's, or the pseudo-terminal.
@@ -722,7 +834,6 @@ pub(crate) fn run(
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         None
     };
-    let handoff = caller.handoff;
     // SAFETY: the closure runs in the forked child before exec and only makes async-signal-safe
     // calls.
     unsafe {
@@ -732,10 +843,9 @@ pub(crate) fn run(
                 errno(libc::ioctl(libc::STDOUT_FILENO, libc::TIOCSCTTY, 0), ())?;
             } else {
                 errno(libc::setpgid(0, 0), ())?;
-                if handoff {
-                    // SIGTTOU is still blocked, as it is in the client, so this cannot stop it.
-                    libc::tcsetpgrp(libc::STDIN_FILENO, libc::getpid());
-                }
+                // Drops a Ctrl-Z from before the line above, which would stop the command here and
+                // the client with it, waiting for the exec. The client has it too and forwards it.
+                libc::kill(libc::getpid(), libc::SIGCONT);
             }
             clear_signal_mask()
         });
@@ -786,11 +896,12 @@ pub(crate) fn run(
         let done = &done;
         let log = log.as_mut();
         let sinks = &sinks;
+        let forwarder = &*forwarder;
         // Nothing is sent: the copy's end closes it.
         let (copying, copied) = mpsc::channel::<()>();
         let pumping = scope.spawn(move || {
             let _copying = copying;
-            let deliver = |i: usize, chunk: &[u8]| write_fd(sinks[i], chunk).is_ok();
+            let deliver = |i: usize, chunk: &[u8]| forwarder.deliver(sinks[i], chunk);
             let Some(filters) = filters else {
                 return pump(sources, log, done, deliver);
             };
@@ -802,12 +913,16 @@ pub(crate) fn run(
             let gone = |i: usize| unread(sinks[i]);
             filter::pump(streams.collect(), log, done, stop, |_, _| {}, deliver, gone);
         });
-        let status = wait(pid, &caller);
+        let status = wait(pid, &caller, forwarder);
         phases::mark(phases, "command");
         stop.ended();
+        forwarder.state().ended = true;
+        if caller.reclaim() {
+            // SAFETY: continues the client's group: a pager may have stopped for want of the terminal.
+            unsafe { libc::kill(0, libc::SIGCONT) };
+        }
         done.store(true, Ordering::Release);
-        // Only for a filter that is late: until then the keys do nothing, and the terminal's modes
-        // stay as another program starting in the same pipeline may save them.
+        // Only for a filter that is late: until then the keys do nothing.
         if filter.is_some() && copied.recv_timeout(DRAIN * 2) == Err(RecvTimeoutError::Timeout) {
             caller.drain();
         }
@@ -842,9 +957,10 @@ fn forward_input(to_master: OwnedFd) {
     });
 }
 
-/// Waits for `pid` to end. When it stops (Ctrl-Z), the client gives the terminal back and stops
-/// its own group the same way; when continued, it takes the terminal again and continues it.
-fn wait(pid: libc::pid_t, caller: &Caller) -> io::Result<ExitStatus> {
+/// Waits for `pid` to end. When it stops for want of the terminal, it gets it if the client's group
+/// has it. When it stops otherwise (Ctrl-Z), the client gives the terminal back and stops its own
+/// group the same way; when continued, it continues the command.
+fn wait(pid: libc::pid_t, caller: &Caller, forwarder: &Forwarder) -> io::Result<ExitStatus> {
     loop {
         let mut status = 0;
         // SAFETY: waits for our own child; `status` is written.
@@ -857,14 +973,28 @@ fn wait(pid: libc::pid_t, caller: &Caller) -> io::Result<ExitStatus> {
             return Err(e);
         }
         if libc::WIFSTOPPED(status) {
+            let signal = libc::WSTOPSIG(status);
+            if caller.lend(signal, &forwarder.stop) {
+                continue;
+            }
             caller.give_back();
-            // SAFETY: stops the client the way the command was stopped: its whole group (a
-            // shell's job) under job control, else itself. It returns once continued.
-            unsafe {
-                if is_tty(libc::STDIN_FILENO) {
-                    libc::kill(0, libc::SIGTSTP);
-                } else {
-                    libc::kill(libc::getpid(), libc::SIGSTOP);
+            // After a Ctrl-Z that came to the client the rest of its group has had it too. A second
+            // SIGTSTP while less handles the first would stop less again after `fg`.
+            let told = std::mem::take(&mut forwarder.state().suspended);
+            let piped = forwarder.master.is_none();
+            let tty = is_tty(libc::STDIN_FILENO);
+            // Stops the client the way the command was stopped: its whole group (a shell's job)
+            // under job control, else itself. It returns once continued.
+            if piped && (tty || signal == libc::SIGTSTP) {
+                suspend(tty && !told);
+            } else {
+                // SAFETY: signals the client's own group, or the client.
+                unsafe {
+                    if tty {
+                        libc::kill(0, libc::SIGTSTP);
+                    } else {
+                        libc::kill(libc::getpid(), libc::SIGSTOP);
+                    }
                 }
             }
             caller.take();
