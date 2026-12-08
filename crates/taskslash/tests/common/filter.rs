@@ -23,9 +23,9 @@ pub fn hanging(dir: &Path) -> Vec<String> {
     }
 }
 
-/// Waits up to 5 s for every process of `pids` to be gone, or a zombie nobody has reaped yet.
-pub fn assert_gone(mut pids: Vec<String>) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+/// Waits up to `secs` for every process of `pids` to be gone, or a zombie nobody has reaped yet.
+pub fn assert_gone(mut pids: Vec<String>, secs: u64) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
         pids.retain(|pid| {
             std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z "))
@@ -35,7 +35,7 @@ pub fn assert_gone(mut pids: Vec<String>) {
         }
         if Instant::now() >= deadline {
             let _ = Command::new("kill").arg("-9").args(&pids).status();
-            panic!("filters still running after their client ended: {pids:?}");
+            panic!("processes still running after their client ended: {pids:?}");
         }
         thread::sleep(Duration::from_millis(20));
     }

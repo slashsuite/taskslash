@@ -19,6 +19,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
@@ -576,15 +577,21 @@ fn termios(fd: RawFd) -> Option<libc::termios> {
     }
 }
 
+/// The keys that do nothing while a filter finishes: Ctrl-Z and Ctrl-\.
+const DRAIN_OFF: [usize; 2] = [libc::VSUSP, libc::VQUIT];
+
 /// The caller's terminal as the client found it, and what it changes while the command runs:
 /// raw mode on stdin (the pseudo-terminal path, so each key goes to the command's terminal), or
 /// the terminal's foreground handed to the command's group (the pipe path with a terminal on stdin,
-/// so the command may read it). `Drop` puts it back.
+/// so the command may read it). With a filter, [`Caller::drain`] comes between the command's end and
+/// the filter's. `Drop` puts it back.
 struct Caller {
     saved: Option<libc::termios>,
     raw: bool,
     handoff: bool,
     group: Option<libc::pid_t>,
+    /// Whether `drain` changed the terminal's keys.
+    draining: bool,
 }
 
 impl Caller {
@@ -618,10 +625,47 @@ impl Caller {
         }
     }
 
+    /// The command has ended and its filter has not: a typed Ctrl-C now signals the client, while
+    /// Ctrl-Z and Ctrl-\ still do nothing. The rest of raw mode stays, for the output still to come.
+    fn drain(&mut self) {
+        // SAFETY: as in `take`. Only a terminal the client or its command has is changed.
+        unsafe {
+            if self.handoff && self.group == Some(libc::tcgetpgrp(libc::STDIN_FILENO)) {
+                libc::tcsetpgrp(libc::STDIN_FILENO, libc::getpgrp());
+            }
+            if (self.raw || self.handoff)
+                && Self::in_foreground()
+                && let Some(mut modes) = termios(libc::STDIN_FILENO)
+            {
+                if self.raw {
+                    // NOFLSH: the Ctrl-C does not discard output the terminal has yet to show.
+                    modes.c_lflag |= libc::ISIG | libc::NOFLSH;
+                }
+                for key in DRAIN_OFF {
+                    modes.c_cc[key] = libc::_POSIX_VDISABLE;
+                }
+                // Not TCSADRAIN, which would wait for a caller that is slow to read.
+                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw const modes);
+                self.draining = true;
+            }
+        }
+    }
+
     /// Puts the terminal back as it was found.
     fn give_back(&self) {
         // SAFETY: as in `take`; restoring a saved termios and the client's own group.
         unsafe {
+            // Only the keys: a pager the output is piped to may have set modes of its own.
+            if self.handoff
+                && self.draining
+                && let Some(saved) = self.saved
+                && let Some(mut modes) = termios(libc::STDIN_FILENO)
+            {
+                for key in DRAIN_OFF {
+                    modes.c_cc[key] = saved.c_cc[key];
+                }
+                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw const modes);
+            }
             if self.handoff && self.group.is_some() {
                 libc::tcsetpgrp(libc::STDIN_FILENO, libc::getpgrp());
             }
@@ -657,6 +701,7 @@ pub(crate) fn run(
         raw: pty && stdin_tty,
         handoff: !pty && Caller::in_foreground(),
         group: None,
+        draining: false,
     };
     let mut sources = Vec::new();
     // Where each source's bytes go: an fd of the caller's, or the pseudo-terminal.
@@ -741,7 +786,10 @@ pub(crate) fn run(
         let done = &done;
         let log = log.as_mut();
         let sinks = &sinks;
+        // Nothing is sent: the copy's end closes it.
+        let (copying, copied) = mpsc::channel::<()>();
         let pumping = scope.spawn(move || {
+            let _copying = copying;
             let deliver = |i: usize, chunk: &[u8]| write_fd(sinks[i], chunk).is_ok();
             let Some(filters) = filters else {
                 return pump(sources, log, done, deliver);
@@ -758,9 +806,10 @@ pub(crate) fn run(
         phases::mark(phases, "command");
         stop.ended();
         done.store(true, Ordering::Release);
-        // A filter can go on long after the command: Ctrl-C now has to reach the client.
-        if filter.is_some() {
-            drop(caller);
+        // Only for a filter that is late: until then the keys do nothing, and the terminal's modes
+        // stay as another program starting in the same pipeline may save them.
+        if filter.is_some() && copied.recv_timeout(DRAIN * 2) == Err(RecvTimeoutError::Timeout) {
+            caller.drain();
         }
         if let Err(panic) = pumping.join() {
             std::panic::resume_unwind(panic);

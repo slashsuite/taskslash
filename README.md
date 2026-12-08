@@ -629,7 +629,7 @@ stdin ends, then exits 0. It should flush after every read, or prompts and progr
   before the last output. Once the command has ended too, the filter gets 5 more seconds, even if it
   is still reading or printing; then it has failed. Time you take to read its output mostly does not
   count. With a terminal on stdin, a Ctrl-C typed while the command runs goes to the command alone, so
-  press it again for the filter. Ctrl-C on `taskslash moon` ends the client and its filters at once.
+  press it again for the filter; Ctrl-Z does nothing while the filter finishes. Ctrl-C on `taskslash moon` ends the client and its filters at once.
 - When its client is killed, so is the filter, but not a process the filter itself started.
 - When stdout and stderr are two streams there are two filters, so the order between the two in the
   log can differ from the order they were written in.

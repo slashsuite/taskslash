@@ -315,7 +315,7 @@ fn ctrl_c_ends_a_hung_filter_with_its_client() {
     // SAFETY: signals the group our own child leads; it is not reaped yet.
     assert_eq!(unsafe { libc::kill(-group, libc::SIGINT) }, 0);
     client.wait().unwrap();
-    filter::assert_gone(filters);
+    filter::assert_gone(filters, 5);
 }
 
 #[test]

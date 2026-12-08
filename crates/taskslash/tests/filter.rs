@@ -5,7 +5,7 @@
 use serde_json::Value;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
@@ -401,11 +401,20 @@ fn a_caller_that_leaves_after_the_filter_failed_ends_the_command_as_with_no_filt
 fn a_hung_filter_ends_with_its_killed_client() {
     let daemon = Daemon::start();
     filter::script(&daemon.dir, "x", filter::HANGS);
-    let mut run = daemon.job("exec sleep 600").spawn().unwrap();
+    let mut run = daemon
+        .job("echo $$ >command; exec sleep 600")
+        .spawn()
+        .unwrap();
     let filters = filter::hanging(&daemon.dir);
+    let command = wait_for("the command to run", 20, || {
+        let pid = fs::read_to_string(daemon.dir.join("command")).ok()?;
+        Some(pid.strip_suffix('\n')?.to_owned())
+    });
     run.kill().unwrap();
     run.wait().unwrap();
-    filter::assert_gone(filters);
+    filter::assert_gone(filters, 5);
+    // The daemon stops the command, so that has to be over before the daemon is dropped.
+    filter::assert_gone(vec![command], 20);
 }
 
 /// A filter that prints without end once its input has ended, to a caller that reads all the time
@@ -460,23 +469,39 @@ fn sigterm_ends_a_filter_that_prints_without_end() {
     ends_an_endless_filter(|_, run, _| signal(run, libc::SIGTERM));
 }
 
-#[test]
-fn a_typed_ctrl_c_ends_a_filter_that_prints_without_end() {
-    for piped in [false, true] {
-        let daemon = Daemon::with_filter(
-            "cat >/dev/null; echo >over; while :; do echo more; sleep 0.1; done",
-        );
+/// A run as a shell's foreground job on a terminal of its own, with the terminal on stdin.
+struct Typed {
+    shell: Child,
+    keys: fs::File,
+    modes: ([libc::tcflag_t; 4], [libc::cc_t; libc::NCCS]),
+    screen: thread::JoinHandle<Vec<u8>>,
+}
+
+impl Typed {
+    /// Starts `run`; `piped` sends its stdout elsewhere. A key that stops it ends the shell with 148.
+    fn start(run: &Command, piped: bool) -> Self {
         let (master, slave) = terminal();
-        let mut command = daemon.job("echo one");
+        // Job control: a group with no shell beside it in its session cannot be stopped by a key.
+        let mut command = Command::new("bash");
         command
+            .args(["-c", "set -m; \"$@\"; exit $?", "bash"])
+            .arg(run.get_program())
+            .args(run.get_args())
+            .current_dir(run.get_current_dir().unwrap())
             .stdin(slave.try_clone().unwrap())
             .stdout(slave.try_clone().unwrap())
             .stderr(slave);
+        for (name, value) in run.get_envs() {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
         if piped {
             command.stdout(Stdio::null());
         }
         // SAFETY: setsid and ioctl are async-signal-safe; they make the terminal on stdin the
-        // client's own, so a key typed there can signal it.
+        // shell's own, so a key typed there signals its foreground job.
         unsafe {
             command.pre_exec(|| {
                 if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
@@ -485,20 +510,93 @@ fn a_typed_ctrl_c_ends_a_filter_that_prints_without_end() {
                 Ok(())
             });
         }
-        let mut run = command.spawn().unwrap();
-        drop(command);
-        let mut keys = fs::File::from(master);
-        let mut screen = keys.try_clone().unwrap();
-        let reading = thread::spawn(move || screen.read_to_end(&mut Vec::new()));
+        let keys = fs::File::from(master);
+        let modes = modes(&keys);
+        let shell = command.spawn().unwrap();
+        let mut reader = keys.try_clone().unwrap();
+        let screen = thread::spawn(move || {
+            let mut seen = Vec::new();
+            // Ends with EIO once the other end is closed; what came before is kept.
+            let _ = reader.read_to_end(&mut seen);
+            seen
+        });
+        Self {
+            shell,
+            keys,
+            modes,
+            screen,
+        }
+    }
+
+    /// Types `keys` once the filter of `daemon` has written `over`: the command has ended.
+    fn type_after_the_command(&mut self, daemon: &Daemon, keys: &[u8]) {
         wait_for("the command to be over", 10, || {
             daemon.dir.join("over").exists().then_some(())
         });
         // The client takes a moment to see that too.
         thread::sleep(Duration::from_secs(1));
-        keys.write_all(b"\x03").unwrap();
-        assert_eq!(ends_within(&mut run, 10), Some(0), "piped: {piped}");
-        let _ = reading.join().unwrap();
+        self.keys.write_all(keys).unwrap();
+    }
+
+    /// Waits for the run to end with 0 and the terminal's modes as they were: what the terminal got.
+    fn end(mut self) -> Vec<u8> {
+        assert_eq!(ends_within(&mut self.shell, 20), Some(0));
+        assert_eq!(modes(&self.keys), self.modes, "the terminal's modes");
+        self.screen.join().unwrap()
+    }
+}
+
+/// The modes and control characters of the terminal whose master is `master`.
+fn modes(master: &fs::File) -> ([libc::tcflag_t; 4], [libc::cc_t; libc::NCCS]) {
+    // SAFETY: tcgetattr writes one termios.
+    let t = unsafe {
+        let mut termios = std::mem::zeroed::<libc::termios>();
+        assert_eq!(libc::tcgetattr(master.as_raw_fd(), &raw mut termios), 0);
+        termios
+    };
+    ([t.c_iflag, t.c_oflag, t.c_cflag, t.c_lflag], t.c_cc)
+}
+
+#[test]
+fn a_typed_ctrl_c_ends_a_filter_that_prints_without_end() {
+    for piped in [false, true] {
+        let daemon = Daemon::with_filter(
+            "cat >/dev/null; echo >over; while :; do echo more; sleep 0.1; done",
+        );
+        let mut run = Typed::start(&daemon.job("echo one"), piped);
+        run.type_after_the_command(&daemon, b"\x03");
+        run.end();
         assert!(daemon.recorded().1.trim_end().ends_with(MARKER));
+    }
+}
+
+#[test]
+fn a_ctrl_z_or_ctrl_backslash_typed_while_the_filter_finishes_does_nothing() {
+    for piped in [false, true] {
+        let daemon = Daemon::with_filter("cat >held.$$; echo >over; sleep 3; exec cat held.$$");
+        let mut run = Typed::start(&daemon.job("echo one"), piped);
+        run.type_after_the_command(&daemon, b"\x1a");
+        // Apart, so a stopped run is seen as one before the next key could kill it.
+        thread::sleep(Duration::from_millis(500));
+        run.keys.write_all(b"\x1c").unwrap();
+        let screen = run.end();
+        if !piped {
+            assert_eq!(text(&screen), "one\r\n");
+        }
+        assert_eq!(daemon.recorded().1.trim_end(), "one", "piped: {piped}");
+    }
+}
+
+#[test]
+fn a_terminal_gets_the_same_bytes_from_a_late_filter_as_with_none() {
+    let daemon = Daemon::with_filter("cat >held.$$; sleep 1; exec cat held.$$");
+    for script in ["stty raw; seq 1 20000", "seq 1 20000"] {
+        let mut job = daemon.job(script);
+        let late = Typed::start(&job, false).end();
+        let plain = Typed::start(job.env_remove("TASKSLASH_FILTER"), false).end();
+        assert!(plain.ends_with(b"20000\n") || plain.ends_with(b"20000\r\n"));
+        let sizes = (late.len(), plain.len());
+        assert!(late == plain, "{script}: late and plain bytes {sizes:?}");
     }
 }
 
