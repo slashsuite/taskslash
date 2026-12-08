@@ -212,6 +212,8 @@ fn held_signals(piped: bool) -> libc::sigset_t {
             for signal in FORWARDED_PIPED {
                 libc::sigaddset(&raw mut set, signal);
             }
+            // Still continues a stopped client; held so that the forwarder hears of it.
+            libc::sigaddset(&raw mut set, libc::SIGCONT);
             // A pager reading keys while the command has the terminal: it waits, not the client.
             libc::sigaddset(&raw mut set, libc::SIGTTIN);
             libc::sigaddset(&raw mut set, libc::SIGRTMIN());
@@ -292,7 +294,7 @@ struct Forwarding {
     early: Vec<libc::c_int>,
     /// The command has ended.
     ended: bool,
-    /// A SIGTSTP came, and the client has not stopped since.
+    /// A SIGTSTP came, and the client has not stopped or been continued since.
     suspended: bool,
     /// [`Forwarder::settle`] waits for the signals that came before it.
     settling: bool,
@@ -344,6 +346,7 @@ impl Forwarder {
                 libc::SIGWINCH => self.resize(),
                 // The client's own, meant for the rest of its group.
                 libc::SIGTSTP if own => {}
+                libc::SIGCONT => self.resume(),
                 signal if signal == libc::SIGRTMIN() => {
                     self.state().settling = false;
                     self.settled.notify_all();
@@ -404,6 +407,21 @@ impl Forwarder {
                 libc::kill(-group, signal);
             },
             None => state.early.push(signal),
+        }
+    }
+
+    /// A SIGCONT came. The shell can continue its job after a Ctrl-Z before the client has stopped,
+    /// or when it never will: a command whose leader did not stop (a shell in a vfork, whose child
+    /// did) reports nothing to [`wait`]. Then the command is continued here.
+    fn resume(&self) {
+        let mut state = self.state();
+        if !std::mem::take(&mut state.suspended) || state.ended {
+            return;
+        }
+        state.early.retain(|&signal| signal != libc::SIGTSTP);
+        if let Some(group) = state.group {
+            // SAFETY: as in `forward`.
+            unsafe { libc::kill(-group, libc::SIGCONT) };
         }
     }
 
@@ -1078,15 +1096,20 @@ fn foreground_is_stopped() -> bool {
     Process::read(leader).is_some_and(|leader| leader.stopped)
 }
 
-/// Whether the child `pid` has ended, leaving it to be reaped.
-fn has_ended(pid: libc::pid_t) -> bool {
-    // SAFETY: fills a local siginfo, whose pid stays 0 while the child has not ended.
+/// Whether the child `pid` has one of the `changes` to report, which it keeps.
+fn reports(pid: libc::pid_t, changes: libc::c_int) -> bool {
+    // SAFETY: fills a local siginfo, whose pid stays 0 while there is nothing to report.
     unsafe {
         let mut info = std::mem::zeroed::<libc::siginfo_t>();
-        let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        let flags = changes | libc::WNOHANG | libc::WNOWAIT;
         libc::waitid(libc::P_PID, pid.cast_unsigned(), &raw mut info, flags) < 0
             || info.si_pid() != 0
     }
+}
+
+/// Whether the child `pid` has ended, leaving it to be reaped.
+fn has_ended(pid: libc::pid_t) -> bool {
+    reports(pid, libc::WEXITED)
 }
 
 /// The command `pid` stopped with `signal` for want of a terminal the client cannot lend now.
@@ -1171,10 +1194,22 @@ fn wait(pid: libc::pid_t, caller: &Caller, forwarder: &Forwarder) -> io::Result<
                 unsafe { libc::kill(-pid, libc::SIGKILL) };
                 continue;
             }
+            // With the terminal lent, the keys go to the command alone, and so does what continues it.
+            let shared = piped && !caller.lent();
             caller.give_back();
+            if shared {
+                forwarder.settle();
+            }
+            let mut state = forwarder.state();
+            // The command went on (and may have ended) before the client stopped: the shell continued
+            // the job, and a stop now would come after that.
+            if shared && reports(pid, libc::WCONTINUED | libc::WEXITED) {
+                continue;
+            }
             // After a Ctrl-Z that came to the client the rest of its group has had it too. A second
             // SIGTSTP while less handles the first would stop less again after `fg`.
-            let told = std::mem::take(&mut forwarder.state().suspended);
+            let told = std::mem::take(&mut state.suspended);
+            drop(state);
             // Stops the client the way the command was stopped: its whole group (a shell's job)
             // under job control, else itself. It returns once continued.
             let mut hang_up = false;
