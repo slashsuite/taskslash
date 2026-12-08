@@ -577,7 +577,8 @@ fn ctrl_z_stops_the_command_and_fg_continues_it() {
             shell.press("\x1a");
             shell.see("Stopped");
             shell.see(PROMPT);
-            assert!(stopped(&pid));
+            // The shell says so for its own part of the job: the client may still have to pass Ctrl-Z on.
+            shell.until("the command to stop", |_| stopped(&pid));
             shell.enter("fg");
             shell.until("the command to go on", |_| !stopped(&pid));
         }
