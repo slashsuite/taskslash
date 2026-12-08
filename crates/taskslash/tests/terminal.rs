@@ -426,6 +426,78 @@ fn an_orphaned_nested_run_whose_command_reads_the_terminal_is_hung_up() {
     );
 }
 
+#[test]
+fn an_orphaned_command_is_hung_up_when_nobody_reads_stderr() {
+    let mut shell = Shell::start();
+    shell.enter("mkfifo full; exec 3<>full; dd if=/dev/zero of=full bs=4096 count=1024 oflag=nonblock conv=notrunc 2>dd");
+    shell.see(PROMPT);
+    shell.enter("( (\"$BIN\" run -- sh -c 'echo $$ >pid; until [ -e go ]; do sleep 0.05; done; read x'; echo $? >code) </dev/tty >out 2>&3 & )");
+    shell.pid();
+    shell.answers();
+    fs::write(shell.dir.join("go"), "").unwrap();
+    let code = shell.dir.join("code");
+    shell.until("the orphaned run to end", |_| {
+        fs::read_to_string(&code).is_ok_and(|code| code == "129\n")
+    });
+}
+
+#[test]
+fn two_runs_of_the_foreground_job_that_read_the_terminal_each_get_it() {
+    // The script's group is orphaned both ways: it leads the terminal's session.
+    // A Ctrl-Z stops all but the outermost client, which has to continue the rest.
+    for (start, key) in [
+        ("exec sh both", ""),
+        ("ts sh both", ""),
+        ("exec sh outer", "\x1a"),
+    ] {
+        let mut shell = Shell::start();
+        // Jobs that never ran before would wait for each other.
+        shell.enter("ts true");
+        shell.see(PROMPT);
+        fs::write(
+            shell.dir.join("both"),
+            "reader() { \"$BIN\" run --name job -- sh -c 'echo $$ >pid; read x; echo \"got $x\"' </dev/tty >\"out$1\" 2>\"err$1\"; }
+reader 1 &
+until [ -e go ]; do sleep 0.05; done
+reader 2 &
+wait
+",
+        )
+        .unwrap();
+        fs::write(
+            shell.dir.join("outer"),
+            "\"$BIN\" run --name job -- sh both </dev/tty | cat\n",
+        )
+        .unwrap();
+        let read = |shell: &Shell, file: &str| {
+            fs::read_to_string(shell.dir.join(file)).unwrap_or_default()
+        };
+        shell.enter(start);
+        let first = shell.pid();
+        shell.until("the first to have the terminal", |_| {
+            let stat = fs::read_to_string(format!("/proc/{first}/stat")).unwrap();
+            let fields: Vec<_> = stat.rsplit(") ").next().unwrap().split(' ').collect();
+            fields[0] == "S" && fields[2] == fields[5]
+        });
+        fs::remove_file(shell.dir.join("pid")).unwrap();
+        fs::write(shell.dir.join("go"), "").unwrap();
+        let second = shell.pid();
+        shell.until("the second to wait for it", |shell| {
+            !read(shell, "err2").is_empty() || stopped(&second)
+        });
+        shell.press(key);
+        // The Ctrl-Z may have changed whose turn it is.
+        for line in ["one", "two"] {
+            shell.enter(line);
+            shell.until(line, |shell| {
+                let got = format!("got {line}\n");
+                read(shell, "out1") == got || read(shell, "out2") == got
+            });
+        }
+        assert_eq!(read(&shell, "err1") + &read(&shell, "err2"), "");
+    }
+}
+
 /// A password prompt as sudo and ssh write it, under `before`.
 fn asks_for_a_password(before: &str) {
     let mut shell = Shell::start();
