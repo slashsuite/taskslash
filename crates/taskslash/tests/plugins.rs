@@ -76,6 +76,8 @@ fn a_plugin_runs_in_place_of_taskslash_with_its_arguments_and_exit_code() {
     assert_eq!(text(&out.stdout), format!("{pid}\na\nb c\n"));
 }
 
+// Linux only: with neither variable set, macOS falls back to the user temp dir, so the socket resolves.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_plugin_gets_the_protocol_the_socket_and_the_binary() {
     let tmp = Dir::new("env");

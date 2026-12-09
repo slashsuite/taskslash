@@ -74,6 +74,30 @@ jobs:
       - run: bun run build
         env: *moon-remote-token
 
+  # The crates on Apple silicon (aarch64-apple-darwin). macOS has no systemd and no cgroups, so
+  # every job there takes the plain launch path; tests that need Linux are gated off with a reason.
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: .tool-versions
+      # The moon tests run the workspace's own moon.
+      - run: bun install --frozen-lockfile
+      - run: rustup toolchain install
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # Every failing test at once, not only the first test binary's.
+      - run: cargo test --workspace --locked --no-fail-fast
+      # The launchd install: it writes the agent's plist, bootstraps it and waits for `status`. The
+      # second run is an upgrade: it takes the loaded agent out first.
+      - run: bun scripts/install-service.ts
+      - run: bun scripts/install-service.ts
+      - run: cat ~/Library/LaunchAgents/taskslash.plist && taskslash status
+
   # The Rust dependency gate: advisories, licences, bans and sources, as deny.toml sets them. Its
   # own job, so a new RustSec advisory shows as this check failing, not as the build.
   deny:

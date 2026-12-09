@@ -89,7 +89,7 @@ impl Limits {
     /// What jobs may commit on `machine`: the CPU and memory shares of it, and the write budget.
     pub fn budget(&self, machine: &MachineSnapshot) -> Use {
         Use {
-            cpu: self.cpu_share * machine.cpu.threads as f64,
+            cpu: self.cpu_share * machine.cpu.capacity,
             mem_mib: self.mem_share * machine.memory.total_mib as f64,
             write_mib_s: self.write_mib_s,
         }
@@ -283,7 +283,9 @@ fn committed(running: &[Running]) -> Use {
 /// floored at 0.
 pub fn unmanaged(machine: &MachineSnapshot, managed: &Use) -> Use {
     let shown = Use {
-        cpu: machine.cpu.busy * machine.cpu.threads as f64,
+        // A first cut: busy is a share of every CPU, so this takes the busy CPUs as an even mix of
+        // the core kinds. Work on the efficiency cores alone counts for more than it is.
+        cpu: machine.cpu.busy * machine.cpu.capacity,
         mem_mib: machine
             .memory
             .total_mib

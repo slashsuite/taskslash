@@ -12,6 +12,16 @@ daemon samples the whole machine once a second. From those records it estimates 
 cost, and a job starts only when its estimate fits in the room the machine has left. A job that
 waits says what it waits for.
 
+**On macOS** (Apple silicon) the daemon samples the machine through `sysctl` and the Mach host
+calls, and runs every job as a plain child: jobs are unmeasured, and estimates stay at their kind's
+defaults. It gates on the CPU budget and on memory (the memory budget, the kernel's memory pressure
+level, which counts as `some avg10` 0, 10 or 50, and free memory); it has no CPU or I/O pressure
+gate and no disk-write budget. An efficiency core counts for half a thread, so the CPU budget is
+85% of the performance cores plus 0.5 times the efficiency cores. A filter can outlive a client
+that was killed with SIGKILL. With no `XDG_RUNTIME_DIR`, the socket is
+`<user temp dir>/taskslash/daemon.sock` (the dir `getconf DARWIN_USER_TEMP_DIR` prints) and the
+database is `~/.local/state/taskslash/taskslash.db`.
+
 The proof that it works on a real desktop under load: [`docs/proof/phase-1.md`](docs/proof/phase-1.md).
 
 ## Use
@@ -279,15 +289,19 @@ the newest run's.
 The daemon decides, for each waiting job in the queue's order (below), whether it starts now.
 Three resources count: CPU (threads), memory (MiB) and disk writes (MiB/s).
 
-- **Budget:** CPU is 85% of `cpu.threads` (the CPUs the daemon may use), memory 80% of
+- **Budget:** CPU is 85% of `cpu.capacity`, memory 80% of
   `memory.total_mib`, disk writes 150 MiB/s. Override them in the daemon's environment with
   `TASKSLASH_CPU_SHARE`, `TASKSLASH_MEM_SHARE` and `TASKSLASH_WRITE_MIB_S`.
 - **Committed:** each running job counts at the larger of its estimate and what it uses now (CPU
   and writes over the last 5 seconds, memory at its peak so far; an unmeasured job counts at its
   estimate), plus **unmanaged** use: what the machine shows minus what the jobs use now (an
   unmeasured job at its estimate, so it is not counted twice), floored at 0, the mean of the last
-  30 one second samples. Machine CPU is `cpu.busy` times `cpu.threads`,
-  memory `total_mib - available_mib`, writes the sum over the disks.
+  30 one second samples. Machine CPU is `cpu.busy` times `cpu.capacity` (a first cut: it takes
+  the busy share as an even mix of both core kinds), memory `total_mib - available_mib`, writes the
+  sum over the disks.
+- **Capacity:** `cpu.capacity` is `cpu.threads` (the CPUs the daemon may use). Where the machine
+  has performance and efficiency cores (Apple silicon), it is the performance cores plus 0.5 times
+  the efficiency cores (`EFFICIENCY_WEIGHT`), so an efficiency core counts for half a thread.
 - **A job fits** when, for every resource, committed plus its estimate is within the budget.
 - **Pressure gates:** while any holds nothing starts (but see the wait cap below): CPU `some avg10` over 40, memory `some avg10` over 5,
   I/O `full avg10` over 5 or `some avg10` over 25, `available_mib` under 10% of `total_mib`, a
@@ -732,12 +746,18 @@ It exits 0 when it finished (whatever the verdict), 1 when a run failed, was not
 machine was never calm (a failed run names its side, its exit code and the `taskslash logs --run`
 to read), 2 on a usage error, and 128+N when signal N stopped it.
 
-### Install the daemon as a systemd user unit
+### Install the daemon as a user service
 
 ```bash
 bun scripts/install-service.ts
-journalctl --user -u taskslash -f         # the launch path, then one line per job start and end
+journalctl --user -u taskslash -f         # Linux: the launch path, then one line per job start and end
+tail -f ~/Library/Logs/taskslash.log      # macOS: the same lines
 ```
+
+On Linux it installs a systemd user unit. On macOS it writes a launchd user agent,
+`~/Library/LaunchAgents/taskslash.plist`, that launchd starts at login and again after a failed
+exit, bootstraps it into `gui/<uid>`, and waits for the daemon to answer `status`; when it does not,
+it shows the end of the log. `launchctl kickstart gui/$(id -u)/taskslash` starts it again.
 
 The same command also upgrades: rerun it after pulling a new `main`, and a job running during the restart keeps running but is not recorded.
 

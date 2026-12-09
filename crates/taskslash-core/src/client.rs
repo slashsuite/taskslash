@@ -41,11 +41,17 @@ struct Connection<'a> {
     socket: &'a Path,
 }
 
+/// How the service is started where it is installed as one (`scripts/install-service.ts`).
+#[cfg(target_os = "linux")]
+const START: &str = "systemctl --user start taskslash";
+#[cfg(target_os = "macos")]
+const START: &str = "launchctl kickstart gui/$(id -u)/taskslash";
+
 impl<'a> Connection<'a> {
     fn open(socket: &'a Path) -> Result<Self, Error> {
         let stream = UnixStream::connect(socket).map_err(|e| {
             Error::new(format!(
-                "no daemon at {} ({e}). Start it with 'systemctl --user start taskslash' or 'taskslash daemon'.",
+                "no daemon at {} ({e}). Start it with '{START}' or 'taskslash daemon'.",
                 socket.display()
             ))
         })?;

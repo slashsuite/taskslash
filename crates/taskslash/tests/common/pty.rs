@@ -30,8 +30,13 @@ pub fn terminal() -> (OwnedFd, OwnedFd) {
 /// For a `pre_exec`: the terminal on stdin becomes the new program's own, so a key typed there
 /// signals its foreground job. Async-signal-safe.
 pub fn own_terminal() -> io::Result<()> {
+    // `ioctl` takes a `c_ulong` request on macOS, where `TIOCSCTTY` is a `c_uint`.
+    #[cfg(target_os = "macos")]
+    const TIOCSCTTY: libc::c_ulong = libc::TIOCSCTTY as libc::c_ulong;
+    #[cfg(target_os = "linux")]
+    use libc::TIOCSCTTY;
     // SAFETY: setsid and ioctl change only the calling process.
-    if unsafe { libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 } {
+    if unsafe { libc::setsid() < 0 || libc::ioctl(0, TIOCSCTTY, 0) < 0 } {
         return Err(io::Error::last_os_error());
     }
     Ok(())

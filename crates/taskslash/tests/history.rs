@@ -13,9 +13,18 @@ use std::time::{Duration, Instant};
 
 mod common;
 #[path = "common/session.rs"]
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(
+        dead_code,
+        reason = "only the Linux-only cost test reads the launch path"
+    )
+)]
 mod session;
 
 const BIN: &str = env!("CARGO_BIN_EXE_taskslash");
+// Linux only: only the Linux-only tests use it.
+#[cfg(target_os = "linux")]
 const MIB: f64 = (1u64 << 20) as f64;
 
 /// A directory of its own under the temp dir, holding the socket and the database. Removed on drop.
@@ -124,6 +133,8 @@ fn number(run: &Value, field: &str) -> f64 {
         .unwrap_or_else(|| panic!("{field} is not a number in {run}"))
 }
 
+// Linux only: only the Linux-only tests use it.
+#[cfg(target_os = "linux")]
 fn assert_between(what: &str, value: f64, low: f64, high: f64) {
     assert!(
         (low..=high).contains(&value),
@@ -176,6 +187,8 @@ fn history_estimates_from_the_newest_kind_and_says_where_each_figure_came_from()
     assert!(never.stdout.is_empty(), "{never:?}");
 }
 
+// Linux only: probe.py calls os.posix_fadvise, which macOS lacks, and macOS runs are unmeasured.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_run_costs_what_it_used_on_the_path_this_machine_has() {
     let scoped = session::scope_expected();
@@ -383,6 +396,8 @@ fn an_unknown_key_exits_1_naming_keys_like_it() {
     );
 }
 
+// Linux only: it runs /bin/true, which macOS keeps in /usr/bin.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_long_or_scripted_command_gets_a_short_key_that_typing_it_whole_finds() {
     let daemon = Scratch::new().daemon();
@@ -502,6 +517,8 @@ fn a_moon_target_inside_a_workspace_finds_its_repos_key() {
     );
 }
 
+// Linux only: macOS temp dirs sit behind the /var to /private/var link, so the recorded worktree differs.
+#[cfg(target_os = "linux")]
 #[test]
 fn limit_and_where_filter_the_runs() {
     let daemon = Scratch::new().daemon();

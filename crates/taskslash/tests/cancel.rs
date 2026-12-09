@@ -11,6 +11,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod common;
+// Linux only: only the orphan tests, which are Linux only, read the launch path.
+#[cfg(target_os = "linux")]
 #[path = "common/session.rs"]
 mod session;
 
@@ -464,6 +466,8 @@ fn no_wait_with_a_timeout_or_a_zero_timeout_is_a_usage_error() {
     }
 }
 
+// Linux only: it reads /proc and runs setsid, and macOS stops an orphaned command in a later slice.
+#[cfg(target_os = "linux")]
 /// Whether `pid` has ended: no such process, a zombie its parent has yet to reap, or one being
 /// reaped (`X`, for the moment between the two).
 fn gone(pid: &str) -> bool {
@@ -478,6 +482,8 @@ fn gone(pid: &str) -> bool {
 /// `sleep` that left the command's process group, which only the scope still holds. The test hook
 /// holds the client for a second between forking the command and telling the daemon its pid, so a
 /// command let run before then writes its pids, and is killed, inside that window.
+// Linux only: it reads /proc and runs setsid, and macOS stops an orphaned command in a later slice.
+#[cfg(target_os = "linux")]
 fn a_run_whose_client_is_killed_has_its_command_stopped(launch: Option<&str>) {
     let daemon = Daemon::start_on(&format!("orphan-{}", launch.unwrap_or("default")), launch);
     let shell = daemon.dir.join("shell");
@@ -551,11 +557,15 @@ fn a_run_whose_client_is_killed_has_its_command_stopped(launch: Option<&str>) {
     );
 }
 
+// Linux only: it reads /proc and runs setsid, and macOS stops an orphaned command in a later slice.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_run_whose_client_is_killed_has_its_command_stopped_on_the_machines_path() {
     a_run_whose_client_is_killed_has_its_command_stopped(None);
 }
 
+// Linux only: it reads /proc and runs setsid, and macOS stops an orphaned command in a later slice.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_run_whose_client_is_killed_has_its_command_stopped_on_the_plain_path() {
     a_run_whose_client_is_killed_has_its_command_stopped(Some("plain"));
