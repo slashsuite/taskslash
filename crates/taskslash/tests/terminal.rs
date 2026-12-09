@@ -227,11 +227,15 @@ impl Drop for Shell {
 }
 
 /// Whether process `pid` is stopped.
+// Linux only: only the Linux-only tests use it.
+#[cfg(target_os = "linux")]
 fn stopped(pid: &str) -> bool {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
     stat.contains(") T ")
 }
 
+// Linux only: macOS terminal and job control (pty, process groups, SIGTTIN) come in a later slice.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_backgrounded_run_leaves_the_terminal_to_the_shell() {
     for mut shell in [Shell::start(), Shell::with_filter(LATE)] {
@@ -251,6 +255,8 @@ fn a_backgrounded_run_leaves_the_terminal_to_the_shell() {
     }
 }
 
+// Linux only: macOS terminal and job control (pty, process groups, SIGTTIN) come in a later slice.
+#[cfg(target_os = "linux")]
 #[test]
 fn bg_continues_a_command_that_only_stopped_in_part() {
     let mut shell = Shell::start();
@@ -291,6 +297,8 @@ fn a_pager_shows_the_first_page_and_q_gives_the_prompt() {
     }
 }
 
+// Linux only: macOS terminal and job control (pty, process groups, SIGTTIN) come in a later slice.
+#[cfg(target_os = "linux")]
 #[test]
 fn ctrl_z_in_a_pager_stops_the_run_before_and_after_the_command_ends() {
     // A command that never ends, and one that has ended with more than the pager's pipe holds (64 KiB)
@@ -333,6 +341,8 @@ fn a_command_that_reads_the_terminal_gets_it() {
     shell.stops_a_sleep();
 }
 
+// Linux only: macOS terminal and job control (pty, process groups, SIGTTIN) come in a later slice.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_command_of_a_nested_run_that_reads_the_terminal_gets_it() {
     let mut shell = Shell::start();
@@ -371,6 +381,8 @@ fn a_key_for_a_pager_that_lost_the_terminal_does_not_stop_the_run() {
     assert!(!shell.screen().contains("Stopped"), "{:?}", shell.screen());
 }
 
+// Linux only: macOS terminal and job control (pty, process groups, SIGTTIN) come in a later slice.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_backgrounded_command_that_reads_the_terminal_gets_it_after_fg() {
     let mut shell = Shell::start();
@@ -389,6 +401,8 @@ fn a_backgrounded_command_that_reads_the_terminal_gets_it_after_fg() {
 /// Runs `command` (after `run --`) in the background of a live terminal, in a group whose parent has
 /// exited, so nothing can bring it to the foreground. It must end with `code` and leave no job, and
 /// its stderr must be the one line that says why.
+// Linux only: only the Linux-only tests use it.
+#[cfg(target_os = "linux")]
 fn an_orphan_ends_with(code: &str, command: &str) {
     let mut shell = Shell::start();
     // Two jobs that never ran before would wait for each other.
@@ -421,6 +435,8 @@ fn an_orphan_ends_with(code: &str, command: &str) {
     shell.answers();
 }
 
+// Linux only: macOS terminal and job control (pty, process groups, SIGTTIN) come in a later slice.
+#[cfg(target_os = "linux")]
 #[test]
 fn an_orphaned_background_command_that_uses_the_terminal_is_hung_up() {
     for asks in ["read x", "stty -echo"] {
@@ -431,6 +447,8 @@ fn an_orphaned_background_command_that_uses_the_terminal_is_hung_up() {
     }
 }
 
+// Linux only: macOS terminal and job control (pty, process groups, SIGTTIN) come in a later slice.
+#[cfg(target_os = "linux")]
 #[test]
 fn an_orphaned_background_command_that_ignores_the_hangup_is_killed() {
     an_orphan_ends_with(
@@ -439,6 +457,8 @@ fn an_orphaned_background_command_that_ignores_the_hangup_is_killed() {
     );
 }
 
+// Linux only: macOS terminal and job control (pty, process groups, SIGTTIN) come in a later slice.
+#[cfg(target_os = "linux")]
 #[test]
 fn an_orphaned_nested_run_whose_command_reads_the_terminal_is_hung_up() {
     an_orphan_ends_with(
@@ -447,6 +467,8 @@ fn an_orphaned_nested_run_whose_command_reads_the_terminal_is_hung_up() {
     );
 }
 
+// Linux only: macOS terminal and job control (pty, process groups, SIGTTIN) come in a later slice.
+#[cfg(target_os = "linux")]
 #[test]
 fn an_orphaned_command_is_hung_up_when_nobody_reads_stderr() {
     let mut shell = Shell::start();
@@ -462,6 +484,8 @@ fn an_orphaned_command_is_hung_up_when_nobody_reads_stderr() {
     });
 }
 
+// Linux only: macOS terminal and job control (pty, process groups, SIGTTIN) come in a later slice.
+#[cfg(target_os = "linux")]
 #[test]
 fn two_runs_of_the_foreground_job_that_read_the_terminal_each_get_it() {
     // The script's group is orphaned both ways: it leads the terminal's session.
@@ -505,6 +529,8 @@ wait
 }
 
 /// A password prompt as sudo and ssh write it, under `before`.
+// Linux only: only the Linux-only tests use it.
+#[cfg(target_os = "linux")]
 fn asks_for_a_password(before: &str) {
     let mut shell = Shell::start();
     fs::write(
@@ -533,11 +559,15 @@ echo \"got $x\" | tr a-z A-Z"
     shell.answers();
 }
 
+// Linux only: macOS terminal and job control (pty, process groups, SIGTTIN) come in a later slice.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_password_prompt_is_shown_and_read_without_echo() {
     asks_for_a_password("");
 }
 
+// Linux only: macOS terminal and job control (pty, process groups, SIGTTIN) come in a later slice.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_program_that_stops_itself_after_it_was_given_the_terminal_goes_on() {
     // sudo and ssh catch the signal and then stop themselves with it, which can come after the
@@ -563,6 +593,8 @@ fn ctrl_c_and_ctrl_backslash_end_a_command_that_never_reads_the_terminal() {
     }
 }
 
+// Linux only: macOS terminal and job control (pty, process groups, SIGTTIN) come in a later slice.
+#[cfg(target_os = "linux")]
 #[test]
 fn ctrl_z_stops_the_command_and_fg_continues_it() {
     let mut shell = Shell::start();
@@ -588,6 +620,8 @@ fn ctrl_z_stops_the_command_and_fg_continues_it() {
     }
 }
 
+// Linux only: macOS terminal and job control (pty, process groups, SIGTTIN) come in a later slice.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_run_whose_terminal_closes_without_a_sighup_ends_with_its_command() {
     for to in ["| cat", ""] {

@@ -6,10 +6,17 @@
 use serde_json::Value;
 use std::fs;
 use std::io::Read;
+// Linux only: only the Linux-only tests use it.
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+// Linux only: only the Linux-only tests use it.
+#[cfg(target_os = "linux")]
+use std::os::unix::process::CommandExt;
+// Linux only: only the Linux-only tests use it.
+#[cfg(target_os = "linux")]
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -23,6 +30,8 @@ mod session;
 const BIN: &str = env!("CARGO_BIN_EXE_taskslash");
 
 /// The launch paths every terminal and signal test runs on: the machine's own, and plain.
+// Linux only: only the Linux-only tests use it.
+#[cfg(target_os = "linux")]
 const LAUNCHES: [Option<&str>; 2] = [None, Some("plain")];
 
 /// A directory of its own under the temp dir: socket, database, logs. Removed on drop.
@@ -171,6 +180,8 @@ fn stdout_and_stderr_reach_the_callers_streams_and_the_log() {
 }
 
 /// A pseudo-terminal for the test to be the caller's terminal: (master, slave).
+// Linux only: only the Linux-only tests use it.
+#[cfg(target_os = "linux")]
 fn open_pty() -> (OwnedFd, OwnedFd) {
     let (mut master, mut slave) = (-1, -1);
     // SAFETY: openpty writes two fds; null settings and size take the defaults.
@@ -189,7 +200,11 @@ fn open_pty() -> (OwnedFd, OwnedFd) {
 }
 
 /// The settings of the terminal on `fd` that a run must leave as it found them.
+// Linux only: only the Linux-only tests use it.
+#[cfg(target_os = "linux")]
 type Flags = libc::tcflag_t;
+// Linux only: only the Linux-only tests use it.
+#[cfg(target_os = "linux")]
 fn settings(fd: &OwnedFd) -> (Flags, Flags, Flags, Flags, Vec<u8>) {
     // SAFETY: tcgetattr writes one termios.
     let t = unsafe {
@@ -201,6 +216,8 @@ fn settings(fd: &OwnedFd) -> (Flags, Flags, Flags, Flags, Vec<u8>) {
 }
 
 /// `command` with the pseudo-terminal `slave` as its controlling terminal and its stdio.
+// Linux only: only the Linux-only tests use it.
+#[cfg(target_os = "linux")]
 fn on_terminal(command: &mut Command, slave: &OwnedFd) {
     // `ioctl` takes a `c_ulong` request on macOS, where `TIOCSCTTY` is a `c_uint`.
     #[cfg(target_os = "macos")]
@@ -223,6 +240,8 @@ fn on_terminal(command: &mut Command, slave: &OwnedFd) {
 }
 
 /// Reads `master` on a thread until the terminal's other end is closed.
+// Linux only: only the Linux-only tests use it.
+#[cfg(target_os = "linux")]
 fn drain(master: OwnedFd) -> thread::JoinHandle<Vec<u8>> {
     thread::spawn(move || {
         let mut file = fs::File::from(master);
@@ -238,6 +257,8 @@ fn drain(master: OwnedFd) -> thread::JoinHandle<Vec<u8>> {
     })
 }
 
+// Linux only: macOS terminal and job control (pty, process groups, SIGTTIN) come in a later slice.
+#[cfg(target_os = "linux")]
 #[test]
 fn under_a_terminal_the_command_sees_one_and_the_terminal_is_put_back() {
     for launch in LAUNCHES {
@@ -271,6 +292,8 @@ fn under_a_terminal_the_command_sees_one_and_the_terminal_is_put_back() {
 }
 
 /// Waits up to 10 s for a `sleep` whose parent is `pid`: the command has started.
+// Linux only: only the Linux-only tests use it.
+#[cfg(target_os = "linux")]
 fn wait_for_sleep(pid: u32) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -294,6 +317,8 @@ fn wait_for_sleep(pid: u32) {
     }
 }
 
+// Linux only: it finds the command through /proc.
+#[cfg(target_os = "linux")]
 #[test]
 fn sigint_to_the_client_reaches_the_command_on_pipes_and_on_a_terminal() {
     for launch in LAUNCHES {

@@ -362,6 +362,8 @@ fn a_caller_that_stops_reading_ends_the_command_by_sigpipe_with_no_marker() {
     }
 }
 
+// Linux only: on macOS a filter can outlive a client killed with SIGKILL (no parent-death signal).
+#[cfg(target_os = "linux")]
 #[test]
 fn a_caller_that_leaves_after_the_filter_failed_ends_the_command_as_with_no_filter() {
     let daemon = Daemon::with_filter("exit 0");
@@ -562,6 +564,8 @@ fn a_ctrl_z_or_ctrl_backslash_typed_while_the_filter_finishes_does_nothing() {
     }
 }
 
+// Linux only: macOS terminal and job control (pty, process groups, SIGTTIN) come in a later slice.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_terminal_gets_the_same_bytes_from_a_late_filter_as_with_none() {
     let daemon = Daemon::with_filter("cat >held.$$; sleep 1; exec cat held.$$");

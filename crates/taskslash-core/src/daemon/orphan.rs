@@ -240,12 +240,20 @@ fn group_has_members(group: libc::pid_t) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Linux only: only the Linux-only tests use it.
+    #[cfg(target_os = "linux")]
     use std::io::{BufRead, BufReader};
+    // Linux only: only the Linux-only tests use it.
+    #[cfg(target_os = "linux")]
     use std::os::unix::process::CommandExt;
+    // Linux only: only the Linux-only tests use it.
+    #[cfg(target_os = "linux")]
     use std::process::{Command, Stdio};
 
     /// A shell that ignores SIGTERM and starts a `sleep` of its own, in a group of its own; the
     /// shell, and the sleep's pid. The shell is reaped on a thread, as an orphan's new parent would.
+    // Linux only: only the Linux-only tests use it.
+    #[cfg(target_os = "linux")]
     fn stubborn(group: bool) -> (libc::pid_t, libc::pid_t) {
         let mut command = Command::new("sh");
         command
@@ -264,10 +272,14 @@ mod tests {
         (shell, line.trim().parse().unwrap())
     }
 
+    // Linux only: only the Linux-only tests use it.
+    #[cfg(target_os = "linux")]
     fn gone(pid: libc::pid_t) -> bool {
         matches!(stat(pid), None | Some(Stat { state: 'Z', .. }))
     }
 
+    // Linux only: orphan stopping reads /proc; macOS gets it through libproc in a later slice.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_group_that_ignores_sigterm_is_killed_after_the_grace() {
         let (shell, sleep) = stubborn(true);
@@ -290,6 +302,8 @@ mod tests {
         assert_eq!(orphan.stop(Duration::from_secs(1)), Stopped::Gone);
     }
 
+    // Linux only: orphan stopping reads /proc; macOS gets it through libproc in a later slice.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_tree_is_stopped_and_sigterm_is_enough_for_a_shell_that_takes_it() {
         let mut child = Command::new("sh")
@@ -317,6 +331,8 @@ mod tests {
     }
 
     /// A `sleep 600` in a group of its own, reaped on a thread; its pid.
+    // Linux only: only the Linux-only tests use it.
+    #[cfg(target_os = "linux")]
     fn sleeper() -> libc::pid_t {
         let mut child = Command::new("sleep")
             .arg("600")
@@ -328,6 +344,8 @@ mod tests {
         pid
     }
 
+    // Linux only: orphan stopping reads /proc; macOS gets it through libproc in a later slice.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_reused_pid_is_never_signalled() {
         // A live process stands for a pid given out again: its start time differs.
@@ -348,6 +366,8 @@ mod tests {
         }
     }
 
+    // Linux only: orphan stopping reads /proc; macOS gets it through libproc in a later slice.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_group_whose_leader_has_gone_is_stopped_while_it_has_members_and_never_after() {
         // The shell leads the group, starts a sleep in it and exits at once.
@@ -387,6 +407,8 @@ mod tests {
         assert_eq!(Started::new(1, true), None);
     }
 
+    // Linux only: orphan stopping reads /proc; macOS gets it through libproc in a later slice.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_grace_past_any_clock_waits_no_longer_than_the_cap_and_does_not_panic() {
         let pid = sleeper();
