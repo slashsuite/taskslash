@@ -90,7 +90,8 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: rustup toolchain install
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      # Every failing test at once, not only the first test binary's.
+      - run: cargo test --workspace --locked --no-fail-fast
       # The launchd install: it writes the agent's plist, bootstraps it and waits for `status`.
       - run: bun scripts/install-service.ts
       - run: cat ~/Library/LaunchAgents/taskslash.plist && taskslash status
