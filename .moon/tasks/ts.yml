@@ -24,6 +24,6 @@ implicitInputs:
   # a test that reads it must re-run when it changes.
 
 tasks:
-  # Every project but `scripts` runs its Vitest suite from its own root.
+  # Every project runs its Vitest suite from its own root.
   test:
     command: "bun --bun vitest run"

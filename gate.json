@@ -1,0 +1,60 @@
+{
+  "steps": [
+    {
+      "name": "workflows",
+      "run": "bun scripts/check-workflows.ts .github/workflows/*.yml",
+      "env": {
+        "MOON_BASE": "origin/main"
+      }
+    },
+    {
+      "name": "install",
+      "run": "bun install --frozen-lockfile",
+      "env": {
+        "MOON_BASE": "origin/main"
+      }
+    },
+    {
+      "name": "audit",
+      "run": "bun run audit",
+      "env": {
+        "MOON_BASE": "origin/main"
+      }
+    },
+    {
+      "name": "typecheck",
+      "run": "bun run typecheck",
+      "env": {
+        "MOON_BASE": "origin/main"
+      }
+    },
+    {
+      "name": "lint",
+      "run": "bun run lint",
+      "env": {
+        "MOON_BASE": "origin/main"
+      }
+    },
+    {
+      "name": "format",
+      "run": "bun run format:check",
+      "env": {
+        "MOON_BASE": "origin/main"
+      }
+    },
+    {
+      "name": "test",
+      "run": "bun run test",
+      "env": {
+        "MOON_BASE": "origin/main"
+      }
+    },
+    {
+      "name": "build",
+      "run": "bun run build",
+      "env": {
+        "MOON_BASE": "origin/main"
+      }
+    }
+  ]
+}
