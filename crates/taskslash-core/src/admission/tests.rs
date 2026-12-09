@@ -13,6 +13,9 @@ pub(crate) fn machine() -> MachineSnapshot {
             threads_online: 12,
             busy: 0.0,
             pressure: Pressure::default(),
+            capacity: 10.0,
+            performance_cores: None,
+            efficiency_cores: None,
         },
         memory: Memory {
             total_mib: 65536,
@@ -369,4 +372,36 @@ fn a_never_run_keys_first_line_says_what_it_was_assumed_to_take() {
         "taskslash: job 4 waiting 0s (1st in line): cpu pressure 52% over the 40% gate \
          (never run before: assumed 2.0 threads; --cpu 0.1 says otherwise)"
     );
+}
+
+/// A 4P+4E machine with no jobs running, `busy` of every CPU in use outside taskslash.
+fn apple(busy: f64) -> (MachineSnapshot, Use) {
+    let mut m = machine();
+    m.cpu.threads = 8;
+    m.cpu.threads_online = 8;
+    m.cpu.performance_cores = Some(4);
+    m.cpu.efficiency_cores = Some(4);
+    m.cpu.capacity = crate::sampler::capacity(8, Some(4), Some(4));
+    m.cpu.busy = busy;
+    let outside = unmanaged(&m, &Use::default());
+    (m, outside)
+}
+
+#[test]
+fn efficiency_cores_count_for_half_a_thread() {
+    let test = demand(crate::protocol::Kind::Test.default_cpu_threads());
+    let limits = Limits::default();
+    let at = |busy| {
+        let (m, outside) = apple(busy);
+        check(&m, &outside, &[], &test, &limits)
+    };
+    assert_eq!(apple(0.0).0.cpu.capacity, 6.0);
+    assert_eq!(resource_of(&at(0.9)).0, Resource::Cpu);
+    assert_eq!(at(0.1), Decision::Start);
+    // Counted in threads, 0.55 of 8 leaves room for the job; counted in capacity it does not.
+    assert_eq!(resource_of(&at(0.55)).0, Resource::Cpu);
+    let (mut m, _) = apple(0.55);
+    m.cpu.capacity = 8.0;
+    let outside = unmanaged(&m, &Use::default());
+    assert_eq!(check(&m, &outside, &[], &test, &limits), Decision::Start);
 }

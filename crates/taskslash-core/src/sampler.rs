@@ -34,7 +34,12 @@ pub struct MachineSnapshot {
     pub load: [f64; 3],
 }
 
+/// What one efficiency core counts for against one performance core when the budget is weighed.
+/// A first cut: Apple's efficiency cores run at about half the speed of its performance cores.
+pub const EFFICIENCY_WEIGHT: f64 = 0.5;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "CpuFields")]
 pub struct Cpu {
     /// The CPUs this daemon may run on (its `Cpus_allowed_list`): the budget jobs can use.
     pub threads: usize,
@@ -43,6 +48,52 @@ pub struct Cpu {
     /// The busy share of the `threads` CPUs since the last sample.
     pub busy: f64,
     pub pressure: Pressure,
+    /// The work the CPUs can do, in performance threads: what admission budgets against.
+    /// `threads` where every core is alike; see [`capacity`].
+    pub capacity: f64,
+    /// The performance and efficiency cores, on a machine that has both kinds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub performance_cores: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub efficiency_cores: Option<usize>,
+}
+
+/// How a snapshot is read: one written before `capacity` existed reads as `threads`.
+#[derive(Deserialize)]
+struct CpuFields {
+    threads: usize,
+    threads_online: usize,
+    busy: f64,
+    pressure: Pressure,
+    capacity: Option<f64>,
+    performance_cores: Option<usize>,
+    efficiency_cores: Option<usize>,
+}
+
+impl From<CpuFields> for Cpu {
+    fn from(f: CpuFields) -> Self {
+        Self {
+            threads: f.threads,
+            threads_online: f.threads_online,
+            busy: f.busy,
+            pressure: f.pressure,
+            capacity: f
+                .capacity
+                .unwrap_or_else(|| capacity(f.threads, f.performance_cores, f.efficiency_cores)),
+            performance_cores: f.performance_cores,
+            efficiency_cores: f.efficiency_cores,
+        }
+    }
+}
+
+/// The capacity of `threads` CPUs: performance cores plus [`EFFICIENCY_WEIGHT`] of each
+/// efficiency core when both counts are known, else `threads`.
+#[must_use]
+pub fn capacity(threads: usize, performance: Option<usize>, efficiency: Option<usize>) -> f64 {
+    match (performance, efficiency) {
+        (Some(p), Some(e)) => p as f64 + EFFICIENCY_WEIGHT * e as f64,
+        _ => threads as f64,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -160,6 +211,9 @@ impl MachineSampler for ProcSampler {
                 threads_online: times.len(),
                 busy: round(busy, 3),
                 pressure: pressure("cpu"),
+                capacity: allowed.len() as f64,
+                performance_cores: None,
+                efficiency_cores: None,
             },
             memory: Memory {
                 total_mib: memory.total_mib,
@@ -265,6 +319,20 @@ fn round(value: f64, places: i32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capacity_weighs_efficiency_cores_and_old_snapshots_read_as_threads() {
+        assert_eq!(capacity(8, Some(4), Some(4)), 6.0);
+        assert_eq!(capacity(8, None, None), 8.0);
+        let old = r#"{"threads":10,"threads_online":12,"busy":0.5,
+            "pressure":{"some_avg10":0.0,"some_avg60":0.0,"full_avg10":0.0,"full_avg60":0.0}}"#;
+        let cpu: Cpu = serde_json::from_str(old).unwrap();
+        assert_eq!(cpu.capacity, 10.0);
+        assert_eq!(cpu.performance_cores, None);
+        let json = serde_json::to_string(&cpu).unwrap();
+        assert!(json.contains(r#""capacity":10.0"#), "{json}");
+        assert!(!json.contains("performance_cores"), "{json}");
+    }
 
     #[test]
     fn the_first_sample_has_no_rates() {

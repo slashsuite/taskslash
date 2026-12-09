@@ -420,7 +420,9 @@ impl Forwarder {
     fn wait_for_signals(&self, wanted: libc::sigset_t) {
         let mut writes = 0;
         loop {
-            let (signal, own) = next_signal(wanted, self.state().suspended);
+            // Its own statement: the guard would otherwise hold the state through the wait.
+            let suspended = self.state().suspended;
+            let (signal, own) = next_signal(wanted, suspended);
             match signal {
                 libc::SIGWINCH => self.resize(),
                 // The client's own, meant for the rest of its group.

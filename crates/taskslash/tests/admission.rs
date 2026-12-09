@@ -35,9 +35,14 @@ impl Daemon {
     }
 
     fn start(tag: &str) -> Self {
+        Self::start_on(tag, |machine| common::write_machine(machine, 0.0))
+    }
+
+    /// `start` on the fake machine `write` puts in place.
+    fn start_on(tag: &str, write: impl Fn(&Path)) -> Self {
         let dir = std::env::temp_dir().join(format!("tka-{}-{tag}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        common::write_machine(&dir.join("machine.json"), 0.0);
+        write(&dir.join("machine.json"));
         let log = fs::File::create(dir.join("daemon.log")).unwrap();
         let mut child = Self::command(&dir, &["daemon"])
             .stdout(Stdio::null())
@@ -370,4 +375,41 @@ fn a_never_run_key_says_its_number_and_assumed_cost_and_why_lists_every_waiting_
     let json: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(json["kind"], "ended", "{json}");
     assert_eq!(json["ended"]["as"], "run", "{json}");
+}
+
+/// Writes a fake Apple silicon machine to `path`: 4 performance and 4 efficiency cores, `busy` of
+/// them in use, 64 GiB free and calm. It has no `capacity`, so the daemon works it out: 4 + 0.5 x 4.
+fn write_apple(path: &Path, busy: f64) {
+    let calm = r#"{"some_avg10":0.0,"some_avg60":0.0,"full_avg10":0.0,"full_avg60":0.0}"#;
+    let json = format!(
+        r#"{{"sampled_at":"2026-12-09T00:00:00.000Z",
+"cpu":{{"threads":8,"threads_online":8,"busy":{busy},"pressure":{calm},
+"performance_cores":4,"efficiency_cores":4}},
+"memory":{{"total_mib":65536,"available_mib":65536,"swap_total_mib":0,"swap_free_mib":0,"pressure":{calm}}},
+"io":{{"pressure":{calm},"disks":[]}},
+"mounts":[{{"path":"/fake","total_mib":1048576,"free_mib":1000000,"used":0.05}}],
+"load":[0.0,0.0,0.0]}}"#
+    );
+    fs::write(path, json).unwrap();
+}
+
+/// A test-kind job assumes 2 threads. The budget is 0.85 of capacity 6, so 5.1. Busy 0.55 of it
+/// is 3.3, and 3.3 + 2 is over 5.1; counted in threads it would be 0.55 x 8 + 2 = 6.4 of 6.8.
+#[test]
+fn a_test_job_on_four_performance_and_four_efficiency_cores_weighs_capacity_not_threads() {
+    for (busy, starts) in [(0.9, false), (0.1, true), (0.55, false)] {
+        let mut daemon =
+            Daemon::start_on(&format!("apple{}", busy * 100.0), |m| write_apple(m, busy));
+        daemon.wait_for(3, |s| s["machine"]["cpu"]["capacity"] == 6.0);
+        // Admission counts outside use from the first sample tick on, a second after the start.
+        thread::sleep(Duration::from_millis(1500));
+        daemon.spawn_with("unit", &["--kind", "test"]);
+        if starts {
+            daemon.wait_for(3, |s| listed(s, "jobs", "unit"));
+        } else {
+            let why = daemon.why(daemon.waiting("unit"));
+            assert_eq!(why["kind"], "resource", "busy {busy}: {why}");
+            assert_eq!(why["resource"], "cpu", "busy {busy}: {why}");
+        }
+    }
 }
