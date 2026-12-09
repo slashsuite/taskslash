@@ -27,6 +27,33 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
+#[cfg(target_os = "macos")]
+use std::time::Instant;
+
+/// `TIOCSCTTY` as `ioctl` takes it: a `c_uint` on macOS, the request type already on Linux.
+#[cfg(target_os = "macos")]
+const TIOCSCTTY: libc::c_ulong = libc::TIOCSCTTY as libc::c_ulong;
+#[cfg(target_os = "linux")]
+use libc::TIOCSCTTY;
+
+/// The signal the client sends itself to learn that the forwarder has taken every signal that came
+/// before it ([`Forwarder::settle`]). The kernel hands out pending signals lowest number first, so it
+/// must be numbered above every held one: SIGRTMIN on Linux. macOS has no real-time signals, so
+/// there it is SIGUSR2 (31, the highest), above SIGWINCH (28) and every forwarded one; its
+/// `sigwait` also takes the lowest pending signal first.
+#[cfg(target_os = "linux")]
+fn settle_signal() -> libc::c_int {
+    libc::SIGRTMIN()
+}
+#[cfg(target_os = "macos")]
+fn settle_signal() -> libc::c_int {
+    libc::SIGUSR2
+}
+
+/// How many SIGTSTPs the client has sent its own group (`suspend`) that the forwarder has not taken
+/// yet. macOS's `sigwait` gives no sender, so this tells the forwarder which ones are the client's.
+#[cfg(target_os = "macos")]
+static OWN_STOPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// How long the copy loop waits for more output once the command has exited, and its poll period.
 pub(crate) const DRAIN: Duration = Duration::from_millis(100);
@@ -94,7 +121,13 @@ pub(crate) fn pump(
         }
         let wait = i32::try_from(DRAIN.as_millis()).unwrap_or(100);
         // SAFETY: `fds` is a valid array of `fds.len()` pollfds for the duration of the call.
-        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait) };
+        let ready = unsafe {
+            libc::poll(
+                fds.as_mut_ptr(),
+                libc::nfds_t::try_from(fds.len()).unwrap_or(libc::nfds_t::MAX),
+                wait,
+            )
+        };
         if ready < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
@@ -216,7 +249,7 @@ fn held_signals(piped: bool) -> libc::sigset_t {
             libc::sigaddset(&raw mut set, libc::SIGCONT);
             // A pager reading keys while the command has the terminal: it waits, not the client.
             libc::sigaddset(&raw mut set, libc::SIGTTIN);
-            libc::sigaddset(&raw mut set, libc::SIGRTMIN());
+            libc::sigaddset(&raw mut set, settle_signal());
         }
         libc::sigaddset(&raw mut set, libc::SIGWINCH);
         libc::sigaddset(&raw mut set, libc::SIGTTOU);
@@ -265,10 +298,71 @@ fn suspend(signal: libc::c_int, group: bool) {
         libc::sigaddset(&raw mut stop, signal);
         libc::pthread_kill(libc::pthread_self(), signal);
         if group {
+            #[cfg(target_os = "macos")]
+            OWN_STOPS.fetch_add(1, Ordering::AcqRel);
             libc::kill(0, signal);
         }
         libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const stop, std::ptr::null_mut());
         hold(&stop);
+    }
+}
+
+/// Waits for the next of the `wanted` signals, at most a [`DRAIN`] tick when `tick`: (the signal, or
+/// 0 when the tick passed or the wait was cut short; whether the client sent it to itself).
+#[cfg(target_os = "linux")]
+fn next_signal(wanted: libc::sigset_t, tick: bool) -> (libc::c_int, bool) {
+    let tick = tick.then_some(libc::timespec {
+        tv_sec: 0,
+        tv_nsec: DRAIN.subsec_nanos().into(),
+    });
+    let timeout = tick.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
+    // SAFETY: `wanted` is initialised and blocked in every thread; `info` is written before it is
+    // read; only a signal sent by a process has the pid asked for, 0 for a key's.
+    unsafe {
+        let mut info = std::mem::zeroed::<libc::siginfo_t>();
+        let signal = libc::sigtimedwait(&raw const wanted, &raw mut info, timeout);
+        (signal, signal > 0 && info.si_pid() == libc::getpid())
+    }
+}
+
+/// As on Linux, but macOS has neither `sigtimedwait` nor a sender in `sigwait`. A tick is a 10 ms
+/// poll of `sigpending` until one of `wanted` is pending, then `sigwait`, which takes the lowest
+/// pending one as Linux does, so [`settle_signal`] still comes after the signals sent before it. Only
+/// this thread waits for `wanted`, so a pending one is still there for the `sigwait`. A SIGTSTP is
+/// the client's own while [`OWN_STOPS`] counts one.
+#[cfg(target_os = "macos")]
+fn next_signal(wanted: libc::sigset_t, tick: bool) -> (libc::c_int, bool) {
+    let deadline = tick.then(|| Instant::now() + DRAIN);
+    if let Some(deadline) = deadline {
+        while !pending(&wanted) {
+            if Instant::now() >= deadline {
+                return (0, false);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let mut signal = 0;
+    // SAFETY: `wanted` is initialised and blocked in every thread; `signal` outlives the call.
+    if unsafe { libc::sigwait(&raw const wanted, &raw mut signal) } != 0 {
+        return (0, false);
+    }
+    let own = signal == libc::SIGTSTP
+        && OWN_STOPS
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .is_ok();
+    (signal, own)
+}
+
+/// Whether one of `wanted` is pending for this process.
+#[cfg(target_os = "macos")]
+fn pending(wanted: &libc::sigset_t) -> bool {
+    // SAFETY: sigpending fills a local set; sigismember only reads initialised sets.
+    unsafe {
+        let mut set = std::mem::zeroed::<libc::sigset_t>();
+        libc::sigpending(&raw mut set);
+        (1..32).any(|signal| {
+            libc::sigismember(&raw const set, signal) == 1 && libc::sigismember(wanted, signal) == 1
+        })
     }
 }
 
@@ -319,35 +413,20 @@ impl Forwarder {
             settled: Condvar::new(),
         });
         let waiting = Arc::clone(&forwarder);
-        thread::spawn(move || waiting.wait_for_signals(&wanted));
+        thread::spawn(move || waiting.wait_for_signals(wanted));
         forwarder
     }
 
-    fn wait_for_signals(&self, wanted: &libc::sigset_t) {
-        let tick = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: DRAIN.subsec_nanos().into(),
-        };
+    fn wait_for_signals(&self, wanted: libc::sigset_t) {
         let mut writes = 0;
         loop {
-            let timeout = if self.state().suspended {
-                &raw const tick
-            } else {
-                std::ptr::null()
-            };
-            // SAFETY: `wanted` is initialised and blocked in every thread; `info` is written before
-            // it is read; only a signal sent by a process has the pid asked for, 0 for a key's.
-            let (signal, own) = unsafe {
-                let mut info = std::mem::zeroed::<libc::siginfo_t>();
-                let signal = libc::sigtimedwait(wanted, &raw mut info, timeout);
-                (signal, signal > 0 && info.si_pid() == libc::getpid())
-            };
+            let (signal, own) = next_signal(wanted, self.state().suspended);
             match signal {
                 libc::SIGWINCH => self.resize(),
                 // The client's own, meant for the rest of its group.
                 libc::SIGTSTP if own => {}
                 libc::SIGCONT => self.resume(),
-                signal if signal == libc::SIGRTMIN() => {
+                signal if signal == settle_signal() => {
                     self.state().settling = false;
                     self.settled.notify_all();
                 }
@@ -372,12 +451,12 @@ impl Forwarder {
     }
 
     /// Returns once every signal that came before is forwarded (pipe path only): the kernel hands
-    /// out pending signals lowest number first, so the client's own SIGRTMIN comes after them.
+    /// out pending signals lowest number first, so the client's own [`settle_signal`] comes after them.
     fn settle(&self) {
         let mut state = self.state();
         state.settling = true;
         // SAFETY: signals this process, where only the forwarder's thread takes it.
-        unsafe { libc::kill(libc::getpid(), libc::SIGRTMIN()) };
+        unsafe { libc::kill(libc::getpid(), settle_signal()) };
         while state.settling {
             state = self
                 .settled
@@ -890,7 +969,7 @@ pub(crate) fn run(
         command.pre_exec(move || {
             if pty {
                 errno(libc::setsid(), ())?;
-                errno(libc::ioctl(libc::STDOUT_FILENO, libc::TIOCSCTTY, 0), ())?;
+                errno(libc::ioctl(libc::STDOUT_FILENO, TIOCSCTTY, 0), ())?;
             } else {
                 errno(libc::setpgid(0, 0), ())?;
                 // Drops a Ctrl-Z from before the line above, which would stop the command here and
@@ -1248,18 +1327,23 @@ fn wait(pid: libc::pid_t, caller: &Caller, forwarder: &Forwarder) -> io::Result<
 fn open_pty() -> io::Result<(OwnedFd, OwnedFd)> {
     let mut master = -1;
     let mut slave = -1;
-    let settings = termios(libc::STDOUT_FILENO);
-    let size = window_size(libc::STDOUT_FILENO);
+    let mut settings = termios(libc::STDOUT_FILENO);
+    let mut size = window_size(libc::STDOUT_FILENO);
+    // `*mut`: macOS takes them so, and Linux takes `*const`, which a `*mut` becomes.
+    let settings: *mut libc::termios = settings
+        .as_mut()
+        .map_or(std::ptr::null_mut(), std::ptr::from_mut);
+    let size: *mut libc::winsize = size
+        .as_mut()
+        .map_or(std::ptr::null_mut(), std::ptr::from_mut);
     // SAFETY: openpty writes two fds; the settings and size are valid or null.
     let opened = unsafe {
         libc::openpty(
             &raw mut master,
             &raw mut slave,
             std::ptr::null_mut(),
-            settings
-                .as_ref()
-                .map_or(std::ptr::null(), std::ptr::from_ref),
-            size.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
+            settings,
+            size,
         )
     };
     errno(opened, ())?;

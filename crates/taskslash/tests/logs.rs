@@ -179,8 +179,8 @@ fn open_pty() -> (OwnedFd, OwnedFd) {
             &raw mut master,
             &raw mut slave,
             std::ptr::null_mut(),
-            std::ptr::null(),
-            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
         )
     };
     assert_eq!(ok, 0, "openpty");
@@ -189,7 +189,8 @@ fn open_pty() -> (OwnedFd, OwnedFd) {
 }
 
 /// The settings of the terminal on `fd` that a run must leave as it found them.
-fn settings(fd: &OwnedFd) -> (u32, u32, u32, u32, Vec<u8>) {
+type Flags = libc::tcflag_t;
+fn settings(fd: &OwnedFd) -> (Flags, Flags, Flags, Flags, Vec<u8>) {
     // SAFETY: tcgetattr writes one termios.
     let t = unsafe {
         let mut t = std::mem::zeroed::<libc::termios>();
@@ -201,6 +202,11 @@ fn settings(fd: &OwnedFd) -> (u32, u32, u32, u32, Vec<u8>) {
 
 /// `command` with the pseudo-terminal `slave` as its controlling terminal and its stdio.
 fn on_terminal(command: &mut Command, slave: &OwnedFd) {
+    // `ioctl` takes a `c_ulong` request on macOS, where `TIOCSCTTY` is a `c_uint`.
+    #[cfg(target_os = "macos")]
+    const TIOCSCTTY: libc::c_ulong = libc::TIOCSCTTY as libc::c_ulong;
+    #[cfg(target_os = "linux")]
+    use libc::TIOCSCTTY;
     for set in [Command::stdin, Command::stdout, Command::stderr] {
         set(command, Stdio::from(slave.try_clone().unwrap()));
     }
@@ -208,7 +214,7 @@ fn on_terminal(command: &mut Command, slave: &OwnedFd) {
     unsafe {
         command.pre_exec(|| {
             libc::setsid();
-            if libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+            if libc::ioctl(0, TIOCSCTTY, 0) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())

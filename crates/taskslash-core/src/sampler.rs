@@ -233,8 +233,13 @@ fn statvfs(path: &Path) -> Option<Mount> {
         return None;
     }
     let block = buf.f_frsize;
-    let total = buf.f_blocks * block;
-    let free = buf.f_bavail * block;
+    // The block counts are u64 on Linux and u32 on macOS.
+    #[cfg(target_os = "linux")]
+    let (blocks, available) = (buf.f_blocks, buf.f_bavail);
+    #[cfg(target_os = "macos")]
+    let (blocks, available) = (u64::from(buf.f_blocks), u64::from(buf.f_bavail));
+    let total = blocks * block;
+    let free = available * block;
     let used = if total == 0 {
         0.0
     } else {

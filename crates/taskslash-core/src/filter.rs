@@ -82,7 +82,9 @@ impl Filter {
         unsafe {
             command.pre_exec(move || {
                 // A killed client cannot end its filters. The kernel sends this when the thread
-                // that forked ends, not the process.
+                // that forked ends, not the process. macOS has no such signal, so there a filter
+                // can outlive a client killed with SIGKILL.
+                #[cfg(target_os = "linux")]
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0 {
                     return Err(io::Error::last_os_error());
                 }
@@ -509,7 +511,13 @@ fn poll(streams: &[Stream], wait: Duration) -> Option<Vec<Ready>> {
     }
     let wait = i32::try_from(wait.as_millis()).unwrap_or(100);
     // SAFETY: `fds` is a valid array of `fds.len()` pollfds for the duration of the call.
-    let polled = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait) };
+    let polled = unsafe {
+        libc::poll(
+            fds.as_mut_ptr(),
+            libc::nfds_t::try_from(fds.len()).unwrap_or(libc::nfds_t::MAX),
+            wait,
+        )
+    };
     if polled < 0 {
         let interrupted = io::Error::last_os_error().kind() == io::ErrorKind::Interrupted;
         return interrupted.then(|| vec![Ready::default(); streams.len()]);

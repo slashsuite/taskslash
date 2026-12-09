@@ -405,11 +405,18 @@ fn now() -> String {
     rfc3339(SystemTime::now())
 }
 
+/// What `hung_up` polls for. macOS has no POLLRDHUP: a closed peer shows there as POLLIN (a read
+/// of EOF) or POLLHUP, which poll always reports.
+#[cfg(target_os = "linux")]
+const HUNG_UP_EVENTS: libc::c_short = libc::POLLIN | libc::POLLRDHUP;
+#[cfg(target_os = "macos")]
+const HUNG_UP_EVENTS: libc::c_short = libc::POLLIN;
+
 /// Whether the client on `stream` hung up (or sent something, which a waiting client never does).
 fn hung_up(stream: &UnixStream) -> bool {
     let mut fd = libc::pollfd {
         fd: stream.as_raw_fd(),
-        events: libc::POLLIN | libc::POLLRDHUP,
+        events: HUNG_UP_EVENTS,
         revents: 0,
     };
     // SAFETY: `fd` is one valid `pollfd` for the duration of the call, and the timeout is 0.
