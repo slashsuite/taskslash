@@ -33,7 +33,7 @@ fn taskslash(args: &[&str]) -> Command {
 #[test]
 fn status_finds_the_daemon_with_no_env_and_shows_the_machine() {
     let db = std::env::temp_dir().join(format!("tkmac-{}.db", std::process::id()));
-    let _daemon = Daemon(
+    let mut daemon = Daemon(
         taskslash(&["daemon"])
             .env("TASKSLASH_DB", &db)
             .stdout(Stdio::null())
@@ -50,6 +50,13 @@ fn status_finds_the_daemon_with_no_env_and_shows_the_machine() {
         assert!(Instant::now() < deadline, "no answer in 10 s: {out:?}");
         thread::sleep(Duration::from_millis(100));
     };
+    // The answer is this test's daemon, not an installed one that already holds the socket.
+    assert!(daemon.0.try_wait().unwrap().is_none(), "the daemon exited");
+    assert_eq!(
+        status["daemon"]["pid"].as_u64(),
+        Some(u64::from(daemon.0.id())),
+        "{status}"
+    );
     let cpu = &status["machine"]["cpu"];
     assert!(cpu["threads"].as_u64().is_some_and(|n| n > 0), "{status}");
     assert!(

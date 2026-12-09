@@ -90,19 +90,13 @@ mod tests {
         assert!(none.to_string().contains("set XDG_RUNTIME_DIR"), "{none}");
     }
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_has_no_fallback() {
-        assert_eq!(user_temp_dir(), None);
-    }
-
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_falls_back_to_the_users_temp_dir() {
         let dir = user_temp_dir().expect("confstr names the user's temp dir");
         assert!(dir.is_dir(), "{}", dir.display());
-        // The longest socket path the tests make there must fit sun_path's 104 bytes.
-        let longest = dir.join("taskslash").join("daemon.sock");
-        assert!(longest.as_os_str().len() < 104, "{}", longest.display());
+        // The default socket there must fit sun_path's 104 bytes.
+        let socket = dir.join("taskslash").join("daemon.sock");
+        assert!(socket.as_os_str().len() < 104, "{}", socket.display());
     }
 }

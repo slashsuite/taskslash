@@ -126,10 +126,6 @@ fn pressure(level: Option<i32>) -> f64 {
 }
 
 /// The busy share of every CPU between two readings of (busy, total) ticks.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "tick deltas over a second are far below 2^52"
-)]
 fn busy_share(before: &[(u64, u64)], after: &[(u64, u64)]) -> f64 {
     let (busy, total) = before.iter().zip(after).fold((0, 0), |(b, t), (old, new)| {
         (

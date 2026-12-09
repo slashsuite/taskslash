@@ -298,8 +298,12 @@ fn suspend(signal: libc::c_int, group: bool) {
         libc::sigaddset(&raw mut stop, signal);
         libc::pthread_kill(libc::pthread_self(), signal);
         if group {
+            // Only a SIGTSTP is taken back off the count: the forwarder never waits for SIGTTIN
+            // or SIGTTOU.
             #[cfg(target_os = "macos")]
-            OWN_STOPS.fetch_add(1, Ordering::AcqRel);
+            if signal == libc::SIGTSTP {
+                OWN_STOPS.fetch_add(1, Ordering::AcqRel);
+            }
             libc::kill(0, signal);
         }
         libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const stop, std::ptr::null_mut());

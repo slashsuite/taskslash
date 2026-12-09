@@ -140,8 +140,15 @@ function launchd(): () => string {
   }
 
   // 3. An upgrade takes the loaded agent out first, so launchd reads the new plist.
-  if (capture(["launchctl", "print", `${domain}/${LABEL}`]).exitCode === 0) {
+  // bootout can return before the agent is gone, and a bootstrap then fails, so wait for it.
+  const loaded = () => capture(["launchctl", "print", `${domain}/${LABEL}`]).exitCode === 0;
+  if (loaded()) {
     step("launchctl bootout", ["launchctl", "bootout", `${domain}/${LABEL}`]);
+    const gone = Date.now() + READY_TIMEOUT_MS;
+    while (loaded()) {
+      if (Date.now() > gone) fail("launchctl bootout", "the old agent is still loaded");
+      Bun.sleepSync(200);
+    }
   }
 
   // 4. Load the agent, which starts it (RunAtLoad).

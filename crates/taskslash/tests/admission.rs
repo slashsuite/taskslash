@@ -397,9 +397,9 @@ fn write_apple(path: &Path, busy: f64) {
 /// is 3.3, and 3.3 + 2 is over 5.1; counted in threads it would be 0.55 x 8 + 2 = 6.4 of 6.8.
 #[test]
 fn a_test_job_on_four_performance_and_four_efficiency_cores_weighs_capacity_not_threads() {
-    for (busy, starts) in [(0.9, false), (0.1, true), (0.55, false)] {
-        let mut daemon =
-            Daemon::start_on(&format!("apple{}", busy * 100.0), |m| write_apple(m, busy));
+    for (busy, starts) in [(0.9_f64, false), (0.1, true), (0.55, false)] {
+        let tag = format!("apple{}", (busy * 100.0).round());
+        let mut daemon = Daemon::start_on(&tag, |m| write_apple(m, busy));
         daemon.wait_for(3, |s| s["machine"]["cpu"]["capacity"] == 6.0);
         // Admission counts outside use from the first sample tick on, a second after the start.
         thread::sleep(Duration::from_millis(1500));

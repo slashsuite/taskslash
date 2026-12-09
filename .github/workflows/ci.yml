@@ -92,7 +92,9 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # Every failing test at once, not only the first test binary's.
       - run: cargo test --workspace --locked --no-fail-fast
-      # The launchd install: it writes the agent's plist, bootstraps it and waits for `status`.
+      # The launchd install: it writes the agent's plist, bootstraps it and waits for `status`. The
+      # second run is an upgrade: it takes the loaded agent out first.
+      - run: bun scripts/install-service.ts
       - run: bun scripts/install-service.ts
       - run: cat ~/Library/LaunchAgents/taskslash.plist && taskslash status
 
