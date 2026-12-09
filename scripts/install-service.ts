@@ -1,16 +1,21 @@
 /**
- * Installs or upgrades TaskSlash as a systemd user service on this machine, in one command:
- * `bun scripts/install-service.ts` from the repo root. It takes no arguments.
+ * Installs or upgrades TaskSlash as a user service on this machine, in one command:
+ * `bun scripts/install-service.ts` from the repo root. It takes no arguments. The service is a
+ * systemd user unit on Linux and a launchd user agent on macOS.
  *
  * The steps run in order, and the first one that fails stops the script with exit 1 and the
- * failing command's output: cargo install the binary, copy the unit into the user's systemd
- * directory, daemon-reload, then restart the unit when it is active (an upgrade) or enable it
- * now otherwise (a first install). Last, it waits for the daemon to answer `status`, so the
- * run only reports success when the daemon is up.
+ * failing command's output: cargo install the binary, then the service.
+ * - systemd: copy the unit into the user's systemd directory, daemon-reload, then restart the
+ *   unit when it is active (an upgrade) or enable it now otherwise (a first install).
+ * - launchd: write the agent's plist (`launchd.ts`) to ~/Library/LaunchAgents, take out the agent
+ *   when it is loaded (an upgrade), then bootstrap it, which starts it.
+ * Last, it waits for the daemon to answer `status`, so the run only reports success when the
+ * daemon is up; when it does not, it shows the journal or the agent's log.
  */
-import { copyFileSync, mkdirSync } from "node:fs";
+import { copyFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { LABEL, plist } from "./launchd.ts";
 
 const UNIT = "taskslash";
 const REPO_ROOT = join(import.meta.dir, "..");
@@ -95,32 +100,63 @@ liveStep("cargo install", [
   join(REPO_ROOT, "crates", "taskslash"),
 ]);
 
-// 2. The unit file.
-try {
-  mkdirSync(UNIT_DIR, { recursive: true });
-  copyFileSync(UNIT_SOURCE, join(UNIT_DIR, `${UNIT}.service`));
-} catch (error) {
-  fail("copy unit", error instanceof Error ? error.message : String(error));
+/** Steps 2 to 4 under systemd; returns how to read the service's log. */
+function systemd(): () => string {
+  // 2. The unit file.
+  try {
+    mkdirSync(UNIT_DIR, { recursive: true });
+    copyFileSync(UNIT_SOURCE, join(UNIT_DIR, `${UNIT}.service`));
+  } catch (error) {
+    fail("copy unit", error instanceof Error ? error.message : String(error));
+  }
+
+  // 3. systemd reads the unit.
+  step("systemctl daemon-reload", ["systemctl", "--user", "daemon-reload"]);
+
+  // 4. Upgrade a running daemon, or start a new one.
+  const active = capture(["systemctl", "--user", "is-active", UNIT]).output.trim() === "active";
+  if (active) {
+    step("systemctl restart", ["systemctl", "--user", "restart", UNIT]);
+  } else {
+    step("systemctl enable --now", ["systemctl", "--user", "enable", "--now", UNIT]);
+  }
+  return () => capture(["journalctl", "--user", "-u", UNIT, "--no-pager", "-n", "20"]).output;
 }
 
-// 3. systemd reads the unit.
-step("systemctl daemon-reload", ["systemctl", "--user", "daemon-reload"]);
+/** Steps 2 to 4 under launchd; returns how to read the agent's log. */
+function launchd(): () => string {
+  const agents = join(homedir(), "Library", "LaunchAgents");
+  const path = join(agents, `${LABEL}.plist`);
+  const log = join(homedir(), "Library", "Logs", "taskslash.log");
+  const domain = `gui/${process.getuid?.() ?? 0}`;
 
-// 4. Upgrade a running daemon, or start a new one.
-const active = capture(["systemctl", "--user", "is-active", UNIT]).output.trim() === "active";
-if (active) {
-  step("systemctl restart", ["systemctl", "--user", "restart", UNIT]);
-} else {
-  step("systemctl enable --now", ["systemctl", "--user", "enable", "--now", UNIT]);
+  // 2. The agent's plist.
+  try {
+    mkdirSync(agents, { recursive: true });
+    mkdirSync(join(homedir(), "Library", "Logs"), { recursive: true });
+    writeFileSync(path, plist(BINARY, log));
+  } catch (error) {
+    fail("write plist", error instanceof Error ? error.message : String(error));
+  }
+
+  // 3. An upgrade takes the loaded agent out first, so launchd reads the new plist.
+  if (capture(["launchctl", "print", `${domain}/${LABEL}`]).exitCode === 0) {
+    step("launchctl bootout", ["launchctl", "bootout", `${domain}/${LABEL}`]);
+  }
+
+  // 4. Load the agent, which starts it (RunAtLoad).
+  step("launchctl bootstrap", ["launchctl", "bootstrap", domain, path]);
+  return () => capture(["tail", "-n", "20", log]).output;
 }
+
+const serviceLog = process.platform === "darwin" ? launchd() : systemd();
 
 // 5. Wait for the daemon to answer.
 const deadline = Date.now() + READY_TIMEOUT_MS;
 for (;;) {
   const remaining = deadline - Date.now();
   if (remaining <= 0) {
-    const journal = capture(["journalctl", "--user", "-u", UNIT, "--no-pager", "-n", "20"]).output;
-    fail(`${UNIT} did not answer \`status\` within ${READY_TIMEOUT_MS / 1000} s`, journal);
+    fail(`${UNIT} did not answer \`status\` within ${READY_TIMEOUT_MS / 1000} s`, serviceLog());
   }
   if (daemonAnswers(Math.min(READY_PROBE_MS, remaining))) break;
   Bun.sleepSync(Math.min(READY_POLL_MS, Math.max(0, deadline - Date.now())));

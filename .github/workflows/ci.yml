@@ -91,6 +91,9 @@ jobs:
       - run: rustup toolchain install
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # The launchd install: it writes the agent's plist, bootstraps it and waits for `status`.
+      - run: bun scripts/install-service.ts
+      - run: cat ~/Library/LaunchAgents/taskslash.plist && taskslash status
 
   # The Rust dependency gate: advisories, licences, bans and sources, as deny.toml sets them. Its
   # own job, so a new RustSec advisory shows as this check failing, not as the build.
