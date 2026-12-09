@@ -12,7 +12,7 @@ use crate::protocol::{
     ClientMessage, DaemonInfo, DaemonMessage, JobEnded, JobState, Launch, LogFound, LogSelect,
     Status, Was, receive, send,
 };
-use crate::sampler::{FileSampler, MachineSampler, MachineSnapshot, ProcSampler};
+use crate::sampler::{FileSampler, MachineSampler, MachineSnapshot};
 use crate::scheduler::{Scheduler, lock};
 use crate::store::Store;
 use crate::stuck::StuckAfter;
@@ -127,7 +127,10 @@ fn sampler() -> Result<Box<dyn MachineSampler>, Error> {
             eprintln!("taskslash: fake machine from {}", file.display());
             Ok(Box::new(FileSampler::new(file).map_err(Error::new)?))
         }
-        None => Ok(Box::new(ProcSampler::new())),
+        #[cfg(target_os = "linux")]
+        None => Ok(Box::new(crate::sampler::ProcSampler::new())),
+        #[cfg(target_os = "macos")]
+        None => Ok(Box::new(crate::sampler::MacSampler::new())),
     }
 }
 

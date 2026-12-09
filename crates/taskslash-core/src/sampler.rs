@@ -16,6 +16,10 @@ const MIB: f64 = (1u64 << 20) as f64;
 
 mod file;
 pub use file::FileSampler;
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg(target_os = "macos")]
+pub use mac::MacSampler;
 
 /// Something that can say what the machine is doing now.
 pub trait MachineSampler: Send {
