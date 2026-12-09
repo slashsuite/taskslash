@@ -20,7 +20,7 @@ toolchain, so moon never downloads Bun or runs `bun install`. Keep it that way (
 | `floor` | `crates/taskslash-floor` | a bare pass-through and a start benchmark (`floor:bench`, not in the gate) |
 | `benchmark` | `crates/taskslash-benchmark` | the `taskslash benchmark` command plugin |
 | `redact` | `crates/taskslash-redact` | the secret redactor, a filter plugin (`taskslash-filter-redact`) |
-| `scripts` | `scripts` | the repo checks (typecheck and lint only) |
+| `scripts` | `scripts` | the repo checks and their tests |
 
 The `gate` job in `.github/workflows/ci.yml` runs these on GitHub-hosted runners (`ubuntu-latest`),
 and a change is green when all of them pass **from the worktree**:
@@ -35,6 +35,9 @@ bun run format:check              # oxfmt --check (`bun run format` fixes)
 bun run test                      # moon run :test
 bun run build                     # moon run :build
 ```
+
+`gate.json` at the root lists the same steps as CI's `gate` job, in the same order, and
+`scripts/test/gate-json.test.ts` fails when the two differ.
 
 For the crates, `lint` is `cargo clippy --all-targets -- -D warnings`, `test` is `cargo test` and
 `build` is `cargo build`, all `--locked`; `format:check` also runs `moon run :format-check`

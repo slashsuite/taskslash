@@ -2,12 +2,6 @@ $schema: "../.moon/cache/schemas/project.json"
 
 tags: ["ts"]
 
-# No Vitest suite here.
-workspace:
-  inheritedTasks:
-    exclude:
-      - "test"
-
 tasks:
   typecheck:
     command: "tsc -p scripts/tsconfig.json"
@@ -20,3 +14,12 @@ tasks:
       - "/docs/personas/**/*"
     options:
       runFromWorkspaceRoot: true
+  # The gate.json sync test reads both files, so a change to either re-runs it.
+  test:
+    command: "bun --bun vitest run"
+    inputs:
+      - "**/*"
+      - "/gate.json"
+      - "/.github/workflows/ci.yml"
+    options:
+      mergeArgs: "replace"
