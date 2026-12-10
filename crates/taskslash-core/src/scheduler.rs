@@ -61,7 +61,7 @@ pub struct Running {
     pub clock: Instant,
     /// Never seen when it started: the rule of one at a time counts it.
     unknown: bool,
-    /// `None` on the plain launch path, where nothing measures the job.
+    /// `None` for an unmeasured job (a plain job off macOS, or a moon target).
     live: Option<LiveReading>,
     pressure: PressureSum,
     /// Since when it has printed nothing and used next to no CPU, as of the last sample; `None`

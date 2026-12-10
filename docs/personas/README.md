@@ -22,7 +22,7 @@ There are five, an odd number, so a vote of all five always has a winner. Every 
 
 | Who uses it | Covered by | Gap |
 | --- | --- | --- |
-| Developer running several coding agents in worktrees on one desktop | Priya (four agents, gates time out together) | Nobody on macOS or Windows. On macOS jobs run unmeasured, with no I/O gate and no disk-write budget; Windows is not supported. |
+| Developer running several coding agents in worktrees on one desktop | Priya (four agents, gates time out together) | Nobody on macOS or Windows. On macOS moon targets run unmeasured, and there is no I/O gate and no disk-write budget; Windows is not supported. |
 | Coding agent submitting its gate | The agent (reads only stdout, stderr and exit codes) | Nobody who drives TaskSlash through a library rather than the command. |
 | Engineer on a large monorepo running many targets locally | Tomasz (moon, cares about per-key estimates) | Nobody on a build tool other than moon. |
 | Owner of a self-hosted CI runner on a shared workstation | Femi (CI next to his own work) | Nobody running more than one machine, or a pool of runners. |

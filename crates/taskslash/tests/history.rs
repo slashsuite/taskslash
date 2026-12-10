@@ -168,7 +168,8 @@ fn history_estimates_from_the_newest_kind_and_says_where_each_figure_came_from()
     let estimate = &history["estimate"];
     eprintln!("t4: {estimate}");
     assert_eq!(history["runs"][0]["kind"], "build", "{history}");
-    if session::scope_expected() {
+    // On macOS a `taskslash run` job is measured by its process group.
+    if session::scope_expected() || cfg!(target_os = "macos") {
         assert_eq!(estimate["samples"]["measured"], 1, "{estimate}");
         // One measured run: memory and I/O from it; CPU and duration only when it was calm.
         assert_eq!(estimate["source"]["mem"], "history", "{estimate}");

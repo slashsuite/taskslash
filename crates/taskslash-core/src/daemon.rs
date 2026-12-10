@@ -71,7 +71,11 @@ pub fn serve(path: &Path, db: &Path) -> Result<(), Error> {
     // Asked before binding, so a daemon that accepts has already logged its launch path.
     let launch = launch::choose();
     let listener = bind(path)?;
-    if launch == Launch::Plain {
+    if cfg!(target_os = "macos") {
+        eprintln!(
+            "macOS: taskslash run jobs are measured by process group; moon targets run unmeasured"
+        );
+    } else if launch == Launch::Plain {
         eprintln!("taskslash: no systemd user session, jobs run unmeasured");
     }
     eprintln!(

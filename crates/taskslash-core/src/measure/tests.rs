@@ -78,3 +78,14 @@ fn the_recent_rate_is_over_the_newest_window() {
     assert_eq!(recent_rate(&series[..1], 5.0), 0.0);
     assert_eq!(recent_rate(&[], 5.0), 0.0);
 }
+
+#[test]
+fn only_a_plain_job_leading_its_own_group_is_measured_by_group() {
+    // A moon target shares the client's group: measuring it would count the client.
+    assert_eq!(group_to_measure(Launch::Plain, false, 42, true), None);
+    assert_eq!(group_to_measure(Launch::Plain, true, 42, true), Some(42));
+    // Off macOS, or on a scope, the cgroup (or nothing) measures it.
+    assert_eq!(group_to_measure(Launch::Plain, true, 42, false), None);
+    assert_eq!(group_to_measure(Launch::Scope, true, 42, true), None);
+    assert_eq!(group_to_measure(Launch::Plain, true, 0, true), None);
+}

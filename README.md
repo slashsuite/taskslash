@@ -13,8 +13,9 @@ cost, and a job starts only when its estimate fits in the room the machine has l
 waits says what it waits for.
 
 **On macOS** (Apple silicon) the daemon samples the machine through `sysctl` and the Mach host
-calls, and runs every job as a plain child: jobs are unmeasured, and estimates stay at their kind's
-defaults. It gates on the CPU budget and on memory (the memory budget, the kernel's memory pressure
+calls, and runs every job as a plain child. A `taskslash run` job is measured by its process group
+(`proc_pid_rusage` every 250 ms), so its estimates learn; a moon target stays unmeasured, at its
+kind's defaults. It gates on the CPU budget and on memory (the memory budget, the kernel's memory pressure
 level, which counts as `some avg10` 0, 10 or 50, and free memory); it has no CPU or I/O pressure
 gate and no disk-write budget. An efficiency core counts for half a thread, so the CPU budget is
 85% of the performance cores plus 0.5 times the efficiency cores. A filter can outlive a client
@@ -245,10 +246,13 @@ the daemon.
 `systemd-run --user --scope` works. When it does, every job runs in a transient scope under
 `taskslash.slice` (on systemd 254 and newer with `--expand-environment=no`, so `$` in your command
 is left alone), and the daemon reads the scope's cgroup every 250 ms while it runs. When it does
-not (CI, a container, macOS), the daemon logs `taskslash: no systemd user session, jobs run
+not (CI, a container), the daemon logs `taskslash: no systemd user session, jobs run
 unmeasured`, runs jobs as plain children, and records wall time and exit code only. Jobs are
 measured, never capped. `TASKSLASH_LAUNCH=plain` makes the daemon use plain children even where a
 user session exists (the tests use it to run both paths on one machine).
+
+**On macOS** the daemon logs `macOS: taskslash run jobs are measured by process group; moon targets
+run unmeasured`. FEATURES.md (`measured-runs`) says how and what a sample misses.
 
 The database is SQLite, at `$TASKSLASH_DB`, else `$XDG_STATE_HOME/taskslash/taskslash.db`, else
 `~/.local/state/taskslash/taskslash.db`. Only the daemon writes it. It is in WAL mode, so
@@ -277,7 +281,7 @@ or `--mem`):
 | `write_mib_s` | the mean of MiB written per second over the newest 10 measured runs | 0 |
 | `duration_s` | the median wall time of the newest 10 calm runs | none |
 
-A run is **measured** when it has CPU seconds, peak memory and an exit code (the scope path) and is
+A run is **measured** when it has CPU seconds, peak memory and an exit code (the scope path, or a `taskslash run` job on macOS) and is
 not a moon cache hit, and
 **calm** when it is measured and the machine's CPU `some avg10` during it is known and at most 40.
 A run on a starved machine still tells the truth about its memory and bytes written, but not about
