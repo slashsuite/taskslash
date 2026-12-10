@@ -5,16 +5,14 @@ use super::group::Usage;
 use std::mem::MaybeUninit;
 
 /// The Mach timebase, ticks to nanoseconds as `(numer, denom)`; 1/1 if the call fails.
+#[expect(
+    deprecated,
+    reason = "libc points at the mach2 crate; this one call is enough"
+)]
 pub fn timebase() -> (u32, u32) {
     let mut info = libc::mach_timebase_info { numer: 0, denom: 0 };
     // SAFETY: `info` is a valid local the kernel fills in.
-    let status = unsafe {
-        #[expect(
-            deprecated,
-            reason = "libc points at the mach2 crate; this one call is enough"
-        )]
-        libc::mach_timebase_info(&raw mut info)
-    };
+    let status = unsafe { libc::mach_timebase_info(&raw mut info) };
     if status != 0 || info.numer == 0 || info.denom == 0 {
         return (1, 1);
     }

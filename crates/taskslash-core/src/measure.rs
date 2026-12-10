@@ -229,18 +229,15 @@ pub fn group_to_measure(launch: Launch, group: bool, pid: i32, by_group: bool) -
 
 /// A sampler on the process group of a plain job's command, as `group_to_measure` decides; `None`
 /// off macOS.
-pub fn group_sampler(launch: Launch, group: bool, pid: i32) -> Option<Sampler> {
-    let pgid = group_to_measure(launch, group, pid, cfg!(target_os = "macos"))?;
-    start_group(pgid)
-}
-
 #[cfg(target_os = "macos")]
-fn start_group(pgid: u32) -> Option<Sampler> {
-    Some(Sampler::start_group(pgid))
+pub fn group_sampler(launch: Launch, group: bool, pid: i32) -> Option<Sampler> {
+    group_to_measure(launch, group, pid, true).map(Sampler::start_group)
 }
 
+/// Off macOS a plain job is not measured.
 #[cfg(not(target_os = "macos"))]
-fn start_group(_pgid: u32) -> Option<Sampler> {
+pub fn group_sampler(launch: Launch, group: bool, pid: i32) -> Option<Sampler> {
+    group_to_measure(launch, group, pid, false)?;
     None
 }
 

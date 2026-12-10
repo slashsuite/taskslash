@@ -4,7 +4,7 @@
 
 use serde_json::Value;
 use std::fs;
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -73,12 +73,13 @@ fn status_finds_the_daemon_with_no_env_and_shows_the_machine() {
     let _ = std::fs::remove_file(&db);
 }
 
-/// About 2 s busy in the shell, then 32 MiB written by a foreground writer over more than 1 s.
+/// About 3 s busy in the shell, then 32 MiB written by one long-lived writer over more than 1 s,
+/// each MiB synced to disk, and the writer alive for a while after, so a sample sees its total.
 const BUSY_AND_WRITE: &str = r#"end=$(($(date +%s) + 3)); while [ "$(date +%s)" -lt "$end" ]; do :; done
-i=0; while [ "$i" -lt 32 ]; do dd if=/dev/zero of="$OUT" bs=1048576 count=1 oseek="$i" conv=notrunc,fsync 2>/dev/null || exit 9; i=$((i + 1)); sleep 0.05; done"#;
+exec perl -MIO::Handle -e 'open(my $f, ">", $ENV{OUT}) or exit 9; my $mib = "\0" x 1048576; for (1 .. 32) { print $f $mib; $f->flush; $f->sync; select(undef, undef, undef, 0.05) } select(undef, undef, undef, 0.6)'"#;
 
 /// A `taskslash` with its own socket, database and a quiet fake machine, in `dir`.
-fn scratch(dir: &PathBuf, args: &[&str]) -> Command {
+fn scratch(dir: &Path, args: &[&str]) -> Command {
     let mut command = taskslash(args);
     command
         .env("TASKSLASH_SOCKET", dir.join("d.sock"))
