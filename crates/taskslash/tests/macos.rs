@@ -70,7 +70,7 @@ fn status_finds_the_daemon_with_no_env_and_shows_the_machine() {
     let memory = &status["machine"]["memory"]["total_mib"];
     assert!(memory.as_u64().is_some_and(|m| m > 0), "{status}");
     eprintln!("macOS machine: {}", status["machine"]);
-    let _ = std::fs::remove_file(&db);
+    let _ = fs::remove_file(&db);
 }
 
 /// About 3 s busy in the shell, then 32 MiB written by one long-lived writer over more than 1 s,
