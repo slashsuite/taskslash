@@ -89,8 +89,3 @@ fn only_a_plain_job_leading_its_own_group_is_measured_by_group() {
     assert_eq!(group_to_measure(Launch::Scope, true, 42, true), None);
     assert_eq!(group_to_measure(Launch::Plain, true, 0, true), None);
 }
-
-#[test]
-fn a_moon_target_starts_no_group_sampler() {
-    assert!(group_sampler(Launch::Plain, false, 42).is_none());
-}

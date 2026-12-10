@@ -30,8 +30,8 @@ pub struct Running {
     pub job: u64,
     pub key: String,
     pub estimate: Use,
-    /// What it uses now (CPU and writes over the last 5 s, memory as its peak so far); `None` on
-    /// the plain launch path, where it counts at its estimate.
+    /// What it uses now (CPU and writes over the last 5 s, memory as its peak so far); `None` for
+    /// an unmeasured job (a plain job off macOS, or a moon target), which counts at its estimate.
     pub observed: Option<Use>,
     /// Started while its key was never seen: the never-seen rule counts it.
     pub never_seen: bool,

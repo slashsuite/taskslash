@@ -252,7 +252,7 @@ measured, never capped. `TASKSLASH_LAUNCH=plain` makes the daemon use plain chil
 user session exists (the tests use it to run both paths on one machine).
 
 **On macOS** the daemon logs `macOS: taskslash run jobs are measured by process group; moon targets
-run unmeasured`. A `taskslash run` job is measured by its process group: every 250 ms the daemon sums `proc_pid_rusage` over the group's processes (CPU time, physical footprint, bytes written), so its estimates learn from history. A moon target shares the client's group and stays unmeasured. The memory peak is the largest sum at a sample, so a spike shorter than 250 ms is missed; a process that lives less than one interval is not seen at all (the leader's reaped children still count for CPU, not for writes). macOS has no CPU pressure figure, so every measured run there counts as calm.
+run unmeasured`. FEATURES.md (`measured-runs`) says how and what a sample misses.
 
 The database is SQLite, at `$TASKSLASH_DB`, else `$XDG_STATE_HOME/taskslash/taskslash.db`, else
 `~/.local/state/taskslash/taskslash.db`. Only the daemon writes it. It is in WAL mode, so
