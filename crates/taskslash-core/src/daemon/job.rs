@@ -233,7 +233,7 @@ impl Daemon {
 
         let capped = admitted.and_then(|a| a.capped);
         eprintln!("{}", started_line(id, class, argv, capped.as_ref()));
-        let sampler = match self.launch {
+        let mut sampler = match self.launch {
             Launch::Scope => measure::cgroup_dir(&unit).map(Sampler::start),
             Launch::Plain => None,
         };
@@ -279,6 +279,12 @@ impl Daemon {
                 match receive(reader).ok().flatten() {
                     Some(ClientMessage::Running { job, pid, group }) if job == id => {
                         orphan.process = Started::new(pid, group);
+                        if sampler.is_none()
+                            && let Some(group) = measure::group_sampler(self.launch, group, pid)
+                        {
+                            self.scheduler().set_live(id, group.live());
+                            sampler = Some(group);
+                        }
                     }
                     Some(ClientMessage::Exited {
                         job,

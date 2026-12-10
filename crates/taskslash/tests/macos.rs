@@ -3,9 +3,13 @@
 #![cfg(target_os = "macos")]
 
 use serde_json::Value;
+use std::fs;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+
+mod common;
 
 const BIN: &str = env!("CARGO_BIN_EXE_taskslash");
 
@@ -67,4 +71,108 @@ fn status_finds_the_daemon_with_no_env_and_shows_the_machine() {
     assert!(memory.as_u64().is_some_and(|m| m > 0), "{status}");
     eprintln!("macOS machine: {}", status["machine"]);
     let _ = std::fs::remove_file(&db);
+}
+
+/// About 2 s busy in the shell, then 32 MiB written by a foreground writer over more than 1 s.
+const BUSY_AND_WRITE: &str = r#"end=$(($(date +%s) + 3)); while [ "$(date +%s)" -lt "$end" ]; do :; done
+i=0; while [ "$i" -lt 32 ]; do dd if=/dev/zero of="$OUT" bs=1048576 count=1 oseek="$i" conv=notrunc,fsync 2>/dev/null || exit 9; i=$((i + 1)); sleep 0.05; done"#;
+
+/// A `taskslash` with its own socket, database and a quiet fake machine, in `dir`.
+fn scratch(dir: &PathBuf, args: &[&str]) -> Command {
+    let mut command = taskslash(args);
+    command
+        .env("TASKSLASH_SOCKET", dir.join("d.sock"))
+        .env("TASKSLASH_DB", dir.join("runs.db"))
+        .env("TASKSLASH_FAKE_MACHINE", dir.join("machine.json"))
+        .current_dir(dir);
+    command
+}
+
+fn json(command: &mut Command) -> Option<Value> {
+    let out = command.output().unwrap();
+    out.status
+        .success()
+        .then(|| serde_json::from_slice(&out.stdout).expect("JSON"))
+}
+
+#[test]
+fn a_run_is_measured_by_its_process_group() {
+    let dir = std::env::temp_dir().join(format!("tkmac-run-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    common::write_machine(&dir.join("machine.json"), 0.0);
+    let log = fs::File::create(dir.join("daemon.log")).unwrap();
+    let _daemon = Daemon(
+        scratch(&dir, &["daemon"])
+            .stdout(Stdio::null())
+            .stderr(log)
+            .spawn()
+            .expect("the daemon starts"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while json(&mut scratch(&dir, &["status", "--json"])).is_none() {
+        assert!(Instant::now() < deadline, "no daemon in 10 s");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let said = fs::read_to_string(dir.join("daemon.log")).unwrap();
+    assert!(
+        said.contains("taskslash run jobs are measured by process group"),
+        "{said}"
+    );
+
+    let run = |key: &str| {
+        scratch(
+            &dir,
+            &["run", "--name", key, "--", "sh", "-c", BUSY_AND_WRITE],
+        )
+        .env("OUT", dir.join(format!("{key}.out")))
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("run starts")
+    };
+    let mut first = run("mac-measure");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let live = loop {
+        let status = json(&mut scratch(&dir, &["status", "--json"])).unwrap();
+        if let Some(job) = status["jobs"]
+            .as_array()
+            .and_then(|jobs| jobs.iter().find(|job| !job["cpu_threads"].is_null()))
+        {
+            break job.clone();
+        }
+        assert!(
+            first.try_wait().unwrap().is_none(),
+            "ended with no live reading: {status}"
+        );
+        assert!(Instant::now() < deadline, "no live reading: {status}");
+        thread::sleep(Duration::from_millis(100));
+    };
+    eprintln!("live: {live}");
+    assert!(first.wait().unwrap().success());
+
+    let history = json(&mut scratch(&dir, &["history", "mac-measure", "--json"])).expect("history");
+    let row = &history["runs"][0];
+    eprintln!("run: {row}");
+    assert!(
+        row["cpu_usec"].as_u64().is_some_and(|c| c > 1_000_000),
+        "{row}"
+    );
+    assert!(
+        row["peak_mem_bytes"].as_u64().is_some_and(|m| m > 0),
+        "{row}"
+    );
+    assert!(
+        row["written_bytes"].as_u64().is_some_and(|w| w >= 32 << 20),
+        "{row}"
+    );
+
+    assert!(run("mac-measure").wait().unwrap().success());
+    let history = json(&mut scratch(&dir, &["history", "mac-measure", "--json"])).expect("history");
+    eprintln!("estimate: {}", history["estimate"]);
+    assert!(
+        history["estimate"]["samples"]["measured"]
+            .as_u64()
+            .is_some_and(|n| n >= 1),
+        "{history}"
+    );
+    let _ = fs::remove_dir_all(&dir);
 }

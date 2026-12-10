@@ -5,6 +5,7 @@
 //! `/proc/<pid>/io` of each process in the cgroup.
 
 use crate::launch::SLICE;
+use crate::protocol::Launch;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -102,6 +103,31 @@ impl Sampler {
         Self { stop, thread, live }
     }
 
+    /// Samples process group `pgid` every 250 ms until `finish`, from its pids'
+    /// `proc_pid_rusage`. An empty group only skips that sample.
+    #[cfg(target_os = "macos")]
+    fn start_group(pgid: u32) -> Self {
+        let (stop, stopped) = mpsc::channel::<()>();
+        let live = LiveReading::default();
+        let shared = Arc::clone(&live);
+        let thread = thread::spawn(move || {
+            let t0 = Instant::now();
+            let mut readings = group::Group::new(mac::timebase(), shared);
+            loop {
+                let sample = mac::read_group(pgid);
+                readings.take(pgid, &sample, t0.elapsed().as_secs_f64());
+                if stopped.recv_timeout(INTERVAL) != Err(RecvTimeoutError::Timeout) {
+                    // One more reading on the way out.
+                    let sample = mac::read_group(pgid);
+                    readings.take(pgid, &sample, t0.elapsed().as_secs_f64());
+                    break;
+                }
+            }
+            readings.cost()
+        });
+        Self { stop, thread, live }
+    }
+
     /// The latest live reading, updated by the sampling thread.
     pub fn live(&self) -> LiveReading {
         Arc::clone(&self.live)
@@ -190,6 +216,34 @@ impl Readings {
     }
 }
 
+/// The process group to measure once a job's command reports it is running: its pid, when the
+/// command leads a group of its own (`group`), it ran on the plain path, and this platform measures
+/// by group (`by_group`, macOS). A moon target shares the client's group, so it is never measured
+/// this way: the client would count too.
+pub fn group_to_measure(launch: Launch, group: bool, pid: i32, by_group: bool) -> Option<u32> {
+    if launch != Launch::Plain || !group || !by_group {
+        return None;
+    }
+    u32::try_from(pid).ok().filter(|&pid| pid > 0)
+}
+
+/// A sampler on the process group of a plain job's command, as `group_to_measure` decides; `None`
+/// off macOS.
+pub fn group_sampler(launch: Launch, group: bool, pid: i32) -> Option<Sampler> {
+    let pgid = group_to_measure(launch, group, pid, cfg!(target_os = "macos"))?;
+    start_group(pgid)
+}
+
+#[cfg(target_os = "macos")]
+fn start_group(pgid: u32) -> Option<Sampler> {
+    Some(Sampler::start_group(pgid))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn start_group(_pgid: u32) -> Option<Sampler> {
+    None
+}
+
 fn read(path: &Path) -> Option<String> {
     fs::read_to_string(path).ok()
 }
@@ -247,5 +301,9 @@ pub fn written_bytes<'a>(samples: impl IntoIterator<Item = &'a BTreeMap<u32, u64
     samples.into_iter().map(|alive| alive.values().sum()).max()
 }
 
+#[cfg(any(test, target_os = "macos"))]
+mod group;
+#[cfg(target_os = "macos")]
+mod mac;
 #[cfg(test)]
 mod tests;
