@@ -11,10 +11,15 @@ name: CI
 # it). A new repo has neither secret: moon then warns about a 401 and runs on its local cache. A fork sends no token; moon warns
 # about the 401 and runs on its local cache.
 
+# The daily schedule and a manual dispatch run the same jobs on main, so a new npm or RustSec
+# advisory fails main's gate the day it is published, not on the next pull request.
 on:
   pull_request:
   push:
     branches: [main]
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
