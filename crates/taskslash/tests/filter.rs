@@ -361,6 +361,9 @@ fn a_caller_that_stops_reading_ends_the_command_by_sigpipe_with_no_marker() {
     }
 }
 
+// Linux only: once the filter has failed, the client finds a caller that left by polling its stdout,
+// and on macOS poll reports no POLLERR or POLLHUP for a pipe whose reader is gone.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_caller_that_leaves_after_the_filter_failed_ends_the_command_as_with_no_filter() {
     let daemon = Daemon::with_filter("exit 0");
