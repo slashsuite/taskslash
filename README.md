@@ -15,8 +15,8 @@ waits says what it waits for.
 **On macOS** (Apple silicon) the daemon samples the machine through `sysctl` and the Mach host
 calls, and runs every job as a plain child. A `taskslash run` job is measured by its process group
 (`proc_pid_rusage` every 250 ms) and a moon target by its process tree, so their estimates learn. It gates on the CPU budget and on memory (the memory budget, the kernel's memory pressure
-level, which counts as `some avg10` 0, 10 or 50, and free memory); it has no CPU or I/O pressure
-gate and no disk-write budget. An efficiency core counts for half a thread, so the CPU budget is
+level, which counts as `some avg10` 0, 10 or 50, and free memory) and on CPU pressure, a stand-in
+from load (see `*.pressure` below); it has no I/O pressure gate and no disk-write budget. An efficiency core counts for half a thread, so the CPU budget is
 85% of the performance cores plus 0.5 times the efficiency cores. A filter can outlive a client
 that was killed with SIGKILL. With no `XDG_RUNTIME_DIR`, the socket is
 `<user temp dir>/taskslash/daemon.sock` (the dir `getconf DARWIN_USER_TEMP_DIR` prints) and the
@@ -427,11 +427,11 @@ the first one); `as normal` is a class waiting has raised.
 | `cpu.threads` | the CPUs the daemon may run on (its `Cpus_allowed_list`): the budget jobs can use, which can be fewer than are online |
 | `cpu.threads_online` | every CPU the kernel has online |
 | `cpu.busy` | the busy share (0 to 1) of the `threads` CPUs over the last second, from `/proc/stat`; iowait counts as idle |
-| `*.pressure` | `/proc/pressure/{cpu,memory,io}`: the share of time, in percent, that some (`some`) or all (`full`) runnable work waited, averaged over 10 and 60 seconds. A missing `full` line is 0 |
+| `*.pressure` | `/proc/pressure/{cpu,memory,io}`: the share of time, in percent, that some (`some`) or all (`full`) runnable work waited, averaged over 10 and 60 seconds. A missing `full` line is 0. macOS has no stall figures: there CPU `some_avg10` and `some_avg60` are a stand-in from the 1 and 5 minute loads, `100 * (load - capacity) / load` (0 at or under `cpu.capacity`), the share of runnable work with no CPU; it lags a burst and counts runnable threads. CPU `full` and IO are 0, and memory is the kernel's level (0, 10 or 50) |
 | `memory.*_mib` | `/proc/meminfo`: `MemTotal`, `MemAvailable` (what can be handed out without swapping), `SwapTotal`, `SwapFree` |
 | `io.disks[]` | each physical disk in `/sys/block` (not `loop`, `ram`, `zram` or `dm-` devices): `busy` is the share of time it had I/O in flight, `write_mib_s` its write rate |
 | `mounts[]` | `$HOME`, `$TMPDIR` and `/tmp`, one per file system: size, space free to you, and the share used |
-| `load` | `/proc/loadavg`, for people only |
+| `load` | `/proc/loadavg` (`getloadavg` on macOS); on Linux for people only, on macOS the source of CPU pressure |
 | `jobs[]` | each running job: `job`, `key`, `kind`, `class`, `submitter`, `started_at`, its `cpu_threads` and `mem_mib` now (null until the first reading and always on an unmeasured run), and its `estimate` |
 | `waiting[]` | each waiting job, in the order of the last pass: `job`, `key`, `kind`, `class`, `effective_class` (only when waiting has raised it), `submitter`, `waited_s`, `position` (1-based), `reason` (the sentence), `why` (the reason object) and its `estimate` |
 

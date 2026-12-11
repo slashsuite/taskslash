@@ -100,6 +100,18 @@ pub fn capacity(threads: usize, performance: Option<usize>, efficiency: Option<u
     }
 }
 
+/// A CPU pressure stand-in from a load average, for a machine with no pressure stall figures
+/// (macOS): the share, in percent, of runnable work with no CPU to run on. 0 while `load` is at
+/// or under `capacity`, and always under 100.
+#[must_use]
+pub fn load_pressure(load: f64, capacity: f64) -> f64 {
+    if capacity <= 0.0 || load <= capacity {
+        0.0
+    } else {
+        100.0 * (load - capacity) / load
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Memory {
     pub total_mib: u64,
@@ -336,6 +348,20 @@ mod tests {
         let json = serde_json::to_string(&cpu).unwrap();
         assert!(json.contains(r#""capacity":10.0"#), "{json}");
         assert!(!json.contains("performance_cores"), "{json}");
+    }
+
+    #[test]
+    fn load_pressure_is_the_share_of_load_over_capacity() {
+        assert_eq!(load_pressure(0.0, 7.0), 0.0);
+        assert_eq!(load_pressure(3.5, 7.0), 0.0);
+        assert_eq!(load_pressure(7.0, 7.0), 0.0);
+        assert_eq!(load_pressure(12.0, 0.0), 0.0);
+        assert!((load_pressure(10.0, 7.0) - 30.0).abs() < 0.05);
+        assert!((load_pressure(35.0 / 3.0, 7.0) - 40.0).abs() < 1e-9);
+        for load in [7.01, 20.0, 1e3, 1e9] {
+            let p = load_pressure(load, 7.0);
+            assert!(p > 0.0 && p < 100.0, "{load}: {p}");
+        }
     }
 
     #[test]
