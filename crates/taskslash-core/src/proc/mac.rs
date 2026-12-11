@@ -9,12 +9,13 @@ use std::mem::MaybeUninit;
 pub(crate) fn info(pid: libc::pid_t) -> Option<Info> {
     let size = libc::c_int::try_from(size_of::<libc::proc_bsdinfo>()).ok()?;
     let mut bsd = MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    // A non-zero arg asks for a zombie too, which the kernel otherwise reports as no process.
     // SAFETY: `bsd` has room for `size` bytes; it is read only when the kernel wrote all of them.
     let bsd = unsafe {
         let written = libc::proc_pidinfo(
             pid,
             libc::PROC_PIDTBSDINFO,
-            0,
+            1,
             bsd.as_mut_ptr().cast(),
             size,
         );
@@ -67,9 +68,7 @@ pub(crate) fn tree(pid: libc::pid_t) -> Vec<libc::pid_t> {
 
 /// The pids a `proc_list*pids` call writes, given the buffer and its size in bytes; empty on an
 /// error.
-pub(crate) fn list(
-    call: impl Fn(*mut libc::c_void, libc::c_int) -> libc::c_int,
-) -> Vec<libc::pid_t> {
+fn list(call: impl Fn(*mut libc::c_void, libc::c_int) -> libc::c_int) -> Vec<libc::pid_t> {
     let mut pids: Vec<libc::pid_t> = vec![0; 256];
     loop {
         let bytes = libc::c_int::try_from(pids.len() * size_of::<libc::pid_t>()).unwrap_or(0);

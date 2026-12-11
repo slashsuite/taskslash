@@ -3,6 +3,7 @@
 //! `proc_pid_rusage(RUSAGE_INFO_V2)`.
 
 use super::group::Usage;
+use crate::proc;
 use std::mem::MaybeUninit;
 
 /// The Mach timebase, ticks to nanoseconds as `(numer, denom)`; 1/1 if the call fails.
@@ -26,9 +27,7 @@ pub fn read_group(pgid: u32) -> Vec<(u32, Usage)> {
     let Ok(pgid) = libc::pid_t::try_from(pgid) else {
         return Vec::new();
     };
-    // SAFETY: `buffer` has room for `bytes` bytes; the call returns how many pids it wrote.
-    let pids = list(|buffer, bytes| unsafe { libc::proc_listpgrppids(pgid, buffer, bytes) });
-    read_all(pids)
+    read_all(proc::group_members(pgid))
 }
 
 /// `(pid, usage)` of `root` and every process under it now, children found with
@@ -38,39 +37,7 @@ pub fn read_tree(root: u32) -> Vec<(u32, Usage)> {
     let Ok(root) = libc::pid_t::try_from(root) else {
         return Vec::new();
     };
-    let mut pids = vec![root];
-    let mut next = 0;
-    while let Some(&parent) = pids.get(next) {
-        next += 1;
-        // SAFETY: `buffer` has room for `bytes` bytes; the call returns how many pids it wrote.
-        let children =
-            list(|buffer, bytes| unsafe { libc::proc_listchildpids(parent, buffer, bytes) });
-        // A pid already listed is a reused pid seen twice mid-walk; it is walked once.
-        for child in children {
-            if child > 0 && !pids.contains(&child) {
-                pids.push(child);
-            }
-        }
-    }
-    read_all(pids)
-}
-
-/// The pids a `proc_list*pids` call writes, given the buffer and its size in bytes; empty on an
-/// error.
-fn list(call: impl Fn(*mut libc::c_void, libc::c_int) -> libc::c_int) -> Vec<libc::pid_t> {
-    let mut pids: Vec<libc::pid_t> = vec![0; 256];
-    loop {
-        let bytes = libc::c_int::try_from(pids.len() * size_of::<libc::pid_t>()).unwrap_or(0);
-        let Ok(n) = usize::try_from(call(pids.as_mut_ptr().cast(), bytes)) else {
-            return Vec::new();
-        };
-        if n < pids.len() {
-            pids.truncate(n);
-            return pids;
-        }
-        // Full: there may be more, so ask again with twice the room.
-        pids.resize(pids.len() * 2, 0);
-    }
+    read_all(proc::tree(root))
 }
 
 fn read_all(pids: Vec<libc::pid_t>) -> Vec<(u32, Usage)> {

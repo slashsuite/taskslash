@@ -9,7 +9,7 @@ mod mac;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{group_members, info, tree};
 #[cfg(target_os = "macos")]
-pub(crate) use mac::{group_members, info, list, tree};
+pub(crate) use mac::{group_members, info, tree};
 
 /// What a process is doing, as far as stopping it goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,10 +25,6 @@ pub(crate) enum State {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Info {
     pub state: State,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "only the tests read the parent")
-    )]
     pub ppid: libc::pid_t,
     pub pgid: libc::pid_t,
     /// When it started, to tell it from a later process given the same pid: clock ticks after boot

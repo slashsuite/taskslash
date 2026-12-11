@@ -3,7 +3,7 @@
 //! what is left of it SIGTERM, then SIGKILL after a grace period, and ends the job only once it is
 //! gone, so admission never counts a job as ended while its command still runs.
 
-use crate::capture::tree;
+use crate::proc::{self, State, info, tree};
 use std::fs;
 use std::path::PathBuf;
 use std::thread;
@@ -79,14 +79,18 @@ impl Started {
         let (me, my_group) = unsafe { (libc::getpid(), libc::getpgrp()) };
         (pid > 1 && pid != me && pid != my_group).then(|| Self {
             pid,
-            since: stat(pid).and_then(|s| s.since),
+            since: info(pid).and_then(|i| i.since),
             group,
         })
     }
 
     fn still(&self) -> Still {
-        match stat(self.pid) {
-            None | Some(Stat { state: 'Z', .. }) => Still::Gone,
+        match info(self.pid) {
+            None
+            | Some(proc::Info {
+                state: State::Zombie,
+                ..
+            }) => Still::Gone,
             Some(s) if s.since == self.since => Still::Same,
             Some(_) => Still::Reused,
         }
@@ -192,55 +196,17 @@ fn signal(pid: libc::pid_t, signal_number: libc::c_int) -> bool {
     unsafe { libc::kill(pid, signal_number) == 0 }
 }
 
-/// What the daemon reads of `/proc/<pid>/stat`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Stat {
-    state: char,
-    group: libc::pid_t,
-    /// The start time, in clock ticks after boot.
-    since: Option<u64>,
-}
-
-fn stat(pid: libc::pid_t) -> Option<Stat> {
-    parse_stat(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
-}
-
-fn parse_stat(text: &str) -> Option<Stat> {
-    // The name in parentheses may hold spaces and parentheses, so read from the last `)`.
-    let mut fields = text.rsplit_once(") ")?.1.split_whitespace();
-    // The state is field 3, the process group field 5 and the start time field 22.
-    let state = fields.next()?.chars().next()?;
-    let group = fields.nth(1)?.parse().ok()?;
-    let since = fields.nth(16).and_then(|s| s.parse().ok());
-    Some(Stat {
-        state,
-        group,
-        since,
-    })
-}
-
 /// Whether a live process (not a zombie) is in process group `group`.
 fn group_has_members(group: libc::pid_t) -> bool {
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return false;
-    };
-    entries
-        .filter_map(|entry| {
-            entry
-                .ok()?
-                .file_name()
-                .to_str()?
-                .parse::<libc::pid_t>()
-                .ok()
-        })
-        .filter_map(stat)
-        .any(|s| s.group == group && s.state != 'Z')
+    proc::group_members(group)
+        .into_iter()
+        .filter_map(info)
+        .any(|i| i.pgid == group && i.state != State::Zombie)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proc::{State, info};
     use std::io::{BufRead, BufReader};
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
