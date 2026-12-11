@@ -23,13 +23,40 @@ pub fn hanging(dir: &Path) -> Vec<String> {
     }
 }
 
+/// Whether process `pid` is gone or a zombie. Asks the kernel with `kill(pid, 0)`, then `ps` for a
+/// zombie, so it reads the same on Linux and macOS. Panics when `ps` cannot answer.
+pub fn gone(pid: &str) -> bool {
+    let number: libc::pid_t = pid.trim().parse().expect("a pid");
+    // SAFETY: signal 0 only checks that the process exists and may be signalled.
+    if unsafe { libc::kill(number, 0) } < 0 {
+        let error = std::io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::ESRCH) => true,
+            Some(libc::EPERM) => false,
+            _ => panic!("kill({number}, 0): {error}"),
+        };
+    }
+    let out = Command::new("ps")
+        .args(["-o", "stat=", "-p"])
+        .arg(number.to_string())
+        .output()
+        .expect("ps runs");
+    let stat = String::from_utf8_lossy(&out.stdout);
+    if !out.status.success() {
+        assert!(
+            out.status.code() == Some(1) && stat.trim().is_empty(),
+            "ps -o stat= -p {number} failed: {out:?}"
+        );
+        return true;
+    }
+    stat.trim_start().starts_with('Z')
+}
+
 /// Waits up to `secs` for every process of `pids` to be gone, or a zombie nobody has reaped yet.
 pub fn assert_gone(mut pids: Vec<String>, secs: u64) {
     let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
-        pids.retain(|pid| {
-            std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z "))
-        });
+        pids.retain(|pid| !gone(pid));
         if pids.is_empty() {
             return;
         }

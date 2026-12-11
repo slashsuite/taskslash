@@ -228,8 +228,7 @@ wait",
     );
     let sleeper = fs::read_to_string(daemon.dir.join("sleeper")).unwrap();
     wait_for("the filter's child to be gone", 5, || {
-        let stat = fs::read_to_string(format!("/proc/{}/stat", sleeper.trim()));
-        stat.map_or(true, |s| s.contains(") Z ")).then_some(())
+        filter::gone(&sleeper).then_some(())
     });
 }
 
