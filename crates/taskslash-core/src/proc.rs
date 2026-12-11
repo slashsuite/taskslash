@@ -1,5 +1,5 @@
-//! Reading processes: one process's state, parent, group and start time, and on macOS the pids
-//! under a process or in a process group. Linux reads `/proc`; macOS asks libproc.
+//! Reading processes: one process's state, parent, group and start time, the pids under a process
+//! and the pids in a process group. Linux reads `/proc`; macOS asks libproc.
 
 #[cfg(target_os = "linux")]
 mod linux;

@@ -465,7 +465,7 @@ fn no_wait_with_a_timeout_or_a_zero_timeout_is_a_usage_error() {
 }
 
 /// Whether `pid` has ended: `kill(pid, 0)` finds no such process, or `ps` shows a zombie its
-/// parent has yet to reap. Anything it cannot read panics, so it never calls a live process gone.
+/// parent has yet to reap (`Z`), or one being reaped (`X`, Linux, for the moment between the two). Anything it cannot read panics, so it never calls a live process gone.
 fn gone(pid: &str) -> bool {
     let number: libc::pid_t = pid.parse().unwrap_or_else(|_| panic!("not a pid: {pid}"));
     // SAFETY: signal 0 only checks that the process exists.
@@ -498,7 +498,7 @@ fn gone(pid: &str) -> bool {
         stat.starts_with(|c: char| c.is_ascii_uppercase()),
         "ps -o stat= -p {pid} gave {stat:?}"
     );
-    stat.starts_with('Z')
+    stat.starts_with(['Z', 'X'])
 }
 
 /// A `taskslash run` killed before its command ends: the daemon stops the command (the shell and
@@ -514,7 +514,7 @@ fn a_run_whose_client_is_killed_has_its_command_stopped(launch: Option<&str>) {
     // The escaped sleep writes its own pid once it has left the group, so a stop that comes as soon
     // as all three pids are known cannot catch it still in the group.
     let script = format!(
-        "perl -MPOSIX -e 'setsid; exec @ARGV' -- sh -c 'echo $$ > {}; exec sleep 600' & sleep 600 & echo $! > {}; echo $$ > {}; wait",
+        "perl -MPOSIX -e 'setsid or die; exec @ARGV' -- sh -c 'echo $$ > {}; exec sleep 600' & sleep 600 & echo $! > {}; echo $$ > {}; wait",
         escaped.display(),
         sleep.display(),
         shell.display()
