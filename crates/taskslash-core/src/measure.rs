@@ -108,9 +108,10 @@ impl Sampler {
     /// root is the leader whose reaped children count. An empty sample is skipped.
     #[cfg(target_os = "macos")]
     fn start_procs(what: Measure) -> Self {
-        let (pgid, read): (u32, fn(u32) -> Vec<(u32, group::Usage)>) = match what {
-            Measure::Group(pgid) => (pgid, mac::read_group),
-            Measure::Tree(root) => (root, mac::read_tree),
+        let (Measure::Group(leader) | Measure::Tree(leader)) = what;
+        let read = move || match what {
+            Measure::Group(pgid) => mac::read_group(pgid),
+            Measure::Tree(root) => mac::read_tree(root),
         };
         let (stop, stopped) = mpsc::channel::<()>();
         let live = LiveReading::default();
@@ -119,12 +120,12 @@ impl Sampler {
             let t0 = Instant::now();
             let mut readings = group::Group::new(mac::timebase(), shared);
             loop {
-                let sample = read(pgid);
-                readings.take(pgid, &sample, t0.elapsed().as_secs_f64());
+                let sample = read();
+                readings.take(leader, &sample, t0.elapsed().as_secs_f64());
                 if stopped.recv_timeout(INTERVAL) != Err(RecvTimeoutError::Timeout) {
                     // One more reading on the way out.
-                    let sample = read(pgid);
-                    readings.take(pgid, &sample, t0.elapsed().as_secs_f64());
+                    let sample = read();
+                    readings.take(leader, &sample, t0.elapsed().as_secs_f64());
                     break;
                 }
             }
