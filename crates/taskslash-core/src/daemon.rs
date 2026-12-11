@@ -72,9 +72,7 @@ pub fn serve(path: &Path, db: &Path) -> Result<(), Error> {
     let launch = launch::choose();
     let listener = bind(path)?;
     if cfg!(target_os = "macos") {
-        eprintln!(
-            "macOS: taskslash run jobs are measured by process group; moon targets run unmeasured"
-        );
+        eprintln!("macOS: jobs are measured by process group, moon targets by process tree");
     } else if launch == Launch::Plain {
         eprintln!("taskslash: no systemd user session, jobs run unmeasured");
     }

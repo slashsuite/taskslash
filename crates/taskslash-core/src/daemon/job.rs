@@ -280,7 +280,7 @@ impl Daemon {
                     Some(ClientMessage::Running { job, pid, group }) if job == id => {
                         orphan.process = Started::new(pid, group);
                         if sampler.is_none()
-                            && let Some(group) = measure::group_sampler(self.launch, group, pid)
+                            && let Some(group) = measure::process_sampler(self.launch, group, pid)
                         {
                             self.scheduler().set_live(id, group.live());
                             sampler = Some(group);

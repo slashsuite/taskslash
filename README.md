@@ -14,8 +14,7 @@ waits says what it waits for.
 
 **On macOS** (Apple silicon) the daemon samples the machine through `sysctl` and the Mach host
 calls, and runs every job as a plain child. A `taskslash run` job is measured by its process group
-(`proc_pid_rusage` every 250 ms), so its estimates learn; a moon target stays unmeasured, at its
-kind's defaults. It gates on the CPU budget and on memory (the memory budget, the kernel's memory pressure
+(`proc_pid_rusage` every 250 ms) and a moon target by its process tree, so their estimates learn. It gates on the CPU budget and on memory (the memory budget, the kernel's memory pressure
 level, which counts as `some avg10` 0, 10 or 50, and free memory); it has no CPU or I/O pressure
 gate and no disk-write budget. An efficiency core counts for half a thread, so the CPU budget is
 85% of the performance cores plus 0.5 times the efficiency cores. A filter can outlive a client
@@ -251,8 +250,9 @@ unmeasured`, runs jobs as plain children, and records wall time and exit code on
 measured, never capped. `TASKSLASH_LAUNCH=plain` makes the daemon use plain children even where a
 user session exists (the tests use it to run both paths on one machine).
 
-**On macOS** the daemon logs `macOS: taskslash run jobs are measured by process group; moon targets
-run unmeasured`. FEATURES.md (`measured-runs`) says how and what a sample misses.
+**On macOS** the daemon logs `macOS: jobs are measured by process group, moon targets by process
+tree`. A process that double-forks out of a moon target's tree, or lives under 250 ms, is not
+counted. FEATURES.md (`measured-runs`) says how and what a sample misses.
 
 The database is SQLite, at `$TASKSLASH_DB`, else `$XDG_STATE_HOME/taskslash/taskslash.db`, else
 `~/.local/state/taskslash/taskslash.db`. Only the daemon writes it. It is in WAL mode, so

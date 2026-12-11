@@ -31,7 +31,7 @@ pub struct DaemonInfo {
 }
 
 /// A running job and the last live reading of it. The reading is `None` before its first one, and
-/// always for an unmeasured job (a plain job off macOS, or a moon target).
+/// always for an unmeasured job (a plain job off macOS).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JobStatus {
     pub job: u64,

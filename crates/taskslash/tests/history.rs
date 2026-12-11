@@ -188,7 +188,7 @@ fn history_estimates_from_the_newest_kind_and_says_where_each_figure_came_from()
     assert!(never.stdout.is_empty(), "{never:?}");
 }
 
-// Linux only: probe.py calls os.posix_fadvise, which macOS lacks, and macOS runs are unmeasured.
+// Linux only: probe.py calls os.posix_fadvise, which macOS lacks.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_run_costs_what_it_used_on_the_path_this_machine_has() {
