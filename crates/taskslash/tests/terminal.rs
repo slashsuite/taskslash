@@ -185,8 +185,23 @@ impl Shell {
 
     /// Ctrl-Z still stops a program of the shell's.
     fn stops_a_sleep(&mut self) {
-        self.enter("sh -c 'echo up$((1+1)); exec sleep 30'");
+        let file = self.dir.join("sleep");
+        let _ = fs::remove_file(&file);
+        self.enter("sh -c 'echo $$ >sleep; echo up$((1+1)); exec sleep 30'");
         self.see("up2");
+        // The job can print before the shell gives it the terminal; a Ctrl-Z then goes to the shell.
+        let pid = fs::read_to_string(&file).unwrap().trim().to_owned();
+        self.until("the sleep to have the terminal", |_| {
+            let out = Command::new("ps")
+                .args(["-o", "pgid=,tpgid=", "-p", &pid])
+                .output()
+                .unwrap();
+            let groups: Vec<_> = String::from_utf8_lossy(&out.stdout)
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect();
+            groups.len() == 2 && groups[0] == groups[1]
+        });
         self.press("\x1a");
         self.see("Stopped");
         self.see(PROMPT);
