@@ -1,9 +1,12 @@
 //! The real sampler on macOS, over `sysctl` and the Mach host calls. macOS has no pressure stall
-//! figures and no per-disk counters to read without privileges, so CPU and IO pressure are 0, the
-//! disk list is empty, and memory pressure is the kernel's own level, mapped onto `some avg10`.
+//! figures and no per-disk counters to read without privileges. CPU pressure is a stand-in from the
+//! load average over capacity ([`load_pressure`]: `some avg10` from the 1 minute load, `some avg60`
+//! from the 5 minute load, `full` 0); it lags a burst, since the 1 minute load is a decaying average,
+//! and it counts runnable threads, not stalled time. IO pressure is 0, the disk list is empty, and
+//! memory pressure is the kernel's own level, mapped onto `some avg10`.
 
 use super::{
-    Cpu, Io, MOUNTS_EVERY, MachineSampler, MachineSnapshot, Memory, Mount, capacity,
+    Cpu, Io, MOUNTS_EVERY, MachineSampler, MachineSnapshot, Memory, Mount, capacity, load_pressure,
     one_per_device, round, statvfs,
 };
 use crate::procfs::{self, Pressure};
@@ -84,14 +87,20 @@ impl MachineSampler for MacSampler {
         }
         let (swap_total_mib, swap_free_mib) = sysctl::<libc::xsw_usage>(c"vm.swapusage")
             .map_or((0, 0), |s| (s.xsu_total >> 20, s.xsu_avail >> 20));
+        let load = load();
+        let capacity = capacity(self.threads, self.performance, self.efficiency);
         MachineSnapshot {
             sampled_at: procfs::rfc3339(SystemTime::now()),
             cpu: Cpu {
                 threads: self.threads,
                 threads_online: self.threads,
                 busy: round(busy, 3),
-                pressure: Pressure::default(),
-                capacity: capacity(self.threads, self.performance, self.efficiency),
+                pressure: Pressure {
+                    some_avg10: load_pressure(load[0], capacity),
+                    some_avg60: load_pressure(load[1], capacity),
+                    ..Pressure::default()
+                },
+                capacity,
                 performance_cores: self.performance,
                 efficiency_cores: self.efficiency,
             },
@@ -110,7 +119,7 @@ impl MachineSampler for MacSampler {
                 disks: Vec::new(),
             },
             mounts: self.mounts.clone(),
-            load: load(),
+            load,
         }
     }
 }

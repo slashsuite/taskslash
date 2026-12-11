@@ -33,8 +33,9 @@ The daemon's decision to start a waiting job.
 The share of CPU, memory and disk writes that jobs may use together.
 
 **Pressure**:
-The kernel's stall reading for CPU, memory or I/O.
-_Avoid_: load
+The kernel's stall reading for CPU, memory or I/O. On macOS, which has no stall reading, CPU
+pressure is a stand-in from the load average over capacity.
+_Avoid_: load, for the load average itself
 
 **Pressure gate**:
 A pressure line that holds every job while it is crossed.

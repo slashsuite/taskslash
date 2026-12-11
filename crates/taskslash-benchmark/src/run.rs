@@ -289,7 +289,9 @@ pub fn rounds(
                 tally.dropped += 1;
                 let why = sample.cpu_some.map_or_else(
                     || "no machine sample fell inside it".to_owned(),
-                    |some| format!("cpu pressure {some:.1} (calm is at most {CALM_CPU_SOME})"),
+                    |some| format!(
+                        "cpu pressure (load stand-in on macOS) {some:.1} (calm is at most {CALM_CPU_SOME})"
+                    ),
                 );
                 progress(&format!("round {round}: {} dropped, {why}", side.label));
             }

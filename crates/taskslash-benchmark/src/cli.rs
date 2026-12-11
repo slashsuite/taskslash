@@ -11,7 +11,7 @@ const LONG_ABOUT: &str = "Compare two commands, two commits or a flag's variatio
 Every run goes through `taskslash run`, so the daemon measures it in its own cgroup and records the
 machine's CPU pressure while it ran. Each side gets one warm-up run (discarded), then the sides run in
 turn (A B A B) until each has --runs calm runs. A run is calm when it was measured and the machine's
-CPU `some avg10` during it is at most 40; a run that is not calm is dropped and run again. After
+CPU `some avg10` during it is at most 40 (on macOS a stand-in from load over capacity); a run that is not calm is dropped and run again. After
 4 * --runs rounds it stops: a side with fewer than 5 calm runs then fails with `machine never calm`.
 
 It prints, per side, the median and quartiles of wall time, CPU seconds and peak memory over its calm

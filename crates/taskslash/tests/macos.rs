@@ -67,6 +67,17 @@ fn status_finds_the_daemon_with_no_env_and_shows_the_machine() {
         cpu["capacity"].as_f64().is_some_and(|c| c > 0.0),
         "{status}"
     );
+    // CPU pressure is the load stand-in: the 1 and 5 minute loads over capacity.
+    let load = &status["machine"]["load"];
+    let capacity = cpu["capacity"].as_f64().unwrap();
+    for (field, i) in [("some_avg10", 0), ("some_avg60", 1)] {
+        let want = taskslash_core::sampler::load_pressure(load[i].as_f64().unwrap(), capacity);
+        let got = cpu["pressure"][field].as_f64().unwrap();
+        assert!(
+            (got - want).abs() < 1e-9,
+            "{field} {got} != {want}: {status}"
+        );
+    }
     let memory = &status["machine"]["memory"]["total_mib"];
     assert!(memory.as_u64().is_some_and(|m| m > 0), "{status}");
     eprintln!("macOS machine: {}", status["machine"]);
