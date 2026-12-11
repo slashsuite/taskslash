@@ -124,7 +124,7 @@ mod tests {
         let child: u32 = line.trim().parse().expect("a pid");
         thread::sleep(Duration::from_millis(500));
         let sample = read_tree(root);
-        // Killed whatever the reading found, so a failing test leaves nothing spinning.
+        // Kill the child before asserting, so a failing test leaves nothing spinning.
         // SAFETY: a plain kill of a pid this test started.
         unsafe { libc::kill(libc::pid_t::try_from(child).unwrap_or(0), libc::SIGKILL) };
         parent.kill().ok();
