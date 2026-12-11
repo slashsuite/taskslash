@@ -3,7 +3,7 @@
 //! what is left of it SIGTERM, then SIGKILL after a grace period, and ends the job only once it is
 //! gone, so admission never counts a job as ended while its command still runs.
 
-use crate::capture::tree;
+use crate::proc::{self, State, info, tree};
 use std::fs;
 use std::path::PathBuf;
 use std::thread;
@@ -79,14 +79,18 @@ impl Started {
         let (me, my_group) = unsafe { (libc::getpid(), libc::getpgrp()) };
         (pid > 1 && pid != me && pid != my_group).then(|| Self {
             pid,
-            since: stat(pid).and_then(|s| s.since),
+            since: info(pid).and_then(|i| i.since),
             group,
         })
     }
 
     fn still(&self) -> Still {
-        match stat(self.pid) {
-            None | Some(Stat { state: 'Z', .. }) => Still::Gone,
+        match info(self.pid) {
+            None
+            | Some(proc::Info {
+                state: State::Zombie,
+                ..
+            }) => Still::Gone,
             Some(s) if s.since == self.since => Still::Same,
             Some(_) => Still::Reused,
         }
@@ -192,68 +196,23 @@ fn signal(pid: libc::pid_t, signal_number: libc::c_int) -> bool {
     unsafe { libc::kill(pid, signal_number) == 0 }
 }
 
-/// What the daemon reads of `/proc/<pid>/stat`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Stat {
-    state: char,
-    group: libc::pid_t,
-    /// The start time, in clock ticks after boot.
-    since: Option<u64>,
-}
-
-fn stat(pid: libc::pid_t) -> Option<Stat> {
-    parse_stat(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
-}
-
-fn parse_stat(text: &str) -> Option<Stat> {
-    // The name in parentheses may hold spaces and parentheses, so read from the last `)`.
-    let mut fields = text.rsplit_once(") ")?.1.split_whitespace();
-    // The state is field 3, the process group field 5 and the start time field 22.
-    let state = fields.next()?.chars().next()?;
-    let group = fields.nth(1)?.parse().ok()?;
-    let since = fields.nth(16).and_then(|s| s.parse().ok());
-    Some(Stat {
-        state,
-        group,
-        since,
-    })
-}
-
 /// Whether a live process (not a zombie) is in process group `group`.
 fn group_has_members(group: libc::pid_t) -> bool {
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return false;
-    };
-    entries
-        .filter_map(|entry| {
-            entry
-                .ok()?
-                .file_name()
-                .to_str()?
-                .parse::<libc::pid_t>()
-                .ok()
-        })
-        .filter_map(stat)
-        .any(|s| s.group == group && s.state != 'Z')
+    proc::group_members(group)
+        .into_iter()
+        .filter_map(info)
+        .any(|i| i.pgid == group && i.state != State::Zombie)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    // Linux only: only the Linux-only tests use it.
-    #[cfg(target_os = "linux")]
     use std::io::{BufRead, BufReader};
-    // Linux only: only the Linux-only tests use it.
-    #[cfg(target_os = "linux")]
     use std::os::unix::process::CommandExt;
-    // Linux only: only the Linux-only tests use it.
-    #[cfg(target_os = "linux")]
     use std::process::{Command, Stdio};
 
     /// A shell that ignores SIGTERM and starts a `sleep` of its own, in a group of its own; the
     /// shell, and the sleep's pid. The shell is reaped on a thread, as an orphan's new parent would.
-    // Linux only: only the Linux-only tests use it.
-    #[cfg(target_os = "linux")]
     fn stubborn(group: bool) -> (libc::pid_t, libc::pid_t) {
         let mut command = Command::new("sh");
         command
@@ -272,14 +231,10 @@ mod tests {
         (shell, line.trim().parse().unwrap())
     }
 
-    // Linux only: only the Linux-only tests use it.
-    #[cfg(target_os = "linux")]
     fn gone(pid: libc::pid_t) -> bool {
-        matches!(stat(pid), None | Some(Stat { state: 'Z', .. }))
+        info(pid).is_none_or(|i| i.state == State::Zombie)
     }
 
-    // Linux only: orphan stopping reads /proc; macOS gets it through libproc in a later slice.
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_group_that_ignores_sigterm_is_killed_after_the_grace() {
         let (shell, sleep) = stubborn(true);
@@ -302,8 +257,6 @@ mod tests {
         assert_eq!(orphan.stop(Duration::from_secs(1)), Stopped::Gone);
     }
 
-    // Linux only: orphan stopping reads /proc; macOS gets it through libproc in a later slice.
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_tree_is_stopped_and_sigterm_is_enough_for_a_shell_that_takes_it() {
         let mut child = Command::new("sh")
@@ -331,8 +284,6 @@ mod tests {
     }
 
     /// A `sleep 600` in a group of its own, reaped on a thread; its pid.
-    // Linux only: only the Linux-only tests use it.
-    #[cfg(target_os = "linux")]
     fn sleeper() -> libc::pid_t {
         let mut child = Command::new("sleep")
             .arg("600")
@@ -344,8 +295,6 @@ mod tests {
         pid
     }
 
-    // Linux only: orphan stopping reads /proc; macOS gets it through libproc in a later slice.
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_reused_pid_is_never_signalled() {
         // A live process stands for a pid given out again: its start time differs.
@@ -355,7 +304,7 @@ mod tests {
                 scope: None,
                 process: Some(Started {
                     pid: other,
-                    since: stat(other).and_then(|s| s.since).map(|s| s + 1),
+                    since: info(other).and_then(|i| i.since).map(|s| s + 1),
                     group,
                 }),
             };
@@ -366,8 +315,6 @@ mod tests {
         }
     }
 
-    // Linux only: orphan stopping reads /proc; macOS gets it through libproc in a later slice.
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_group_whose_leader_has_gone_is_stopped_while_it_has_members_and_never_after() {
         // The shell leads the group, starts a sleep in it and exits at once.
@@ -385,7 +332,7 @@ mod tests {
         let started = Started::new(leader, true);
         child.wait().unwrap();
         let sleep: libc::pid_t = line.trim().parse().unwrap();
-        assert_eq!(stat(sleep).map(|s| s.group), Some(leader));
+        assert_eq!(info(sleep).map(|i| i.pgid), Some(leader));
         assert!(group_has_members(leader));
         let orphan = Orphan {
             scope: None,
@@ -407,8 +354,6 @@ mod tests {
         assert_eq!(Started::new(1, true), None);
     }
 
-    // Linux only: orphan stopping reads /proc; macOS gets it through libproc in a later slice.
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_grace_past_any_clock_waits_no_longer_than_the_cap_and_does_not_panic() {
         let pid = sleeper();
@@ -420,19 +365,5 @@ mod tests {
             orphan.stop(Duration::from_secs(u64::MAX)),
             Stopped::Terminated
         );
-    }
-
-    #[test]
-    fn stat_reads_the_state_and_start_time_past_a_name_with_parentheses() {
-        let line = "42 (a) (b) c) S 1 42 42 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 98765 1000 10";
-        assert_eq!(
-            parse_stat(line),
-            Some(Stat {
-                state: 'S',
-                group: 42,
-                since: Some(98765)
-            })
-        );
-        assert_eq!(stat(-5), None);
     }
 }

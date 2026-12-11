@@ -14,6 +14,7 @@
 
 use crate::filter::{self, Filter};
 use crate::phases::{self, Phases};
+use crate::proc::tree;
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -582,28 +583,6 @@ impl StopState {
             None => {}
         }
     }
-}
-
-/// `pid` and its descendants, from each thread's `/proc/<pid>/task/<tid>/children`.
-pub(crate) fn tree(pid: libc::pid_t) -> Vec<libc::pid_t> {
-    let mut found = vec![pid];
-    let mut next = 0;
-    while let Some(&parent) = found.get(next) {
-        next += 1;
-        let Ok(tasks) = std::fs::read_dir(format!("/proc/{parent}/task")) else {
-            continue;
-        };
-        for task in tasks.flatten() {
-            let children =
-                std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
-            found.extend(
-                children
-                    .split_whitespace()
-                    .filter_map(|c| c.parse::<libc::pid_t>().ok()),
-            );
-        }
-    }
-    found
 }
 
 impl Stop {
