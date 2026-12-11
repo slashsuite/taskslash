@@ -41,7 +41,7 @@ pub(crate) fn group_members(pgid: libc::pid_t) -> Vec<libc::pid_t> {
 }
 
 /// `pid` and its descendants, from each thread's `/proc/<pid>/task/<tid>/children`.
-pub(crate) fn tree(pid: libc::pid_t) -> Vec<libc::pid_t> {
+pub fn tree(pid: libc::pid_t) -> Vec<libc::pid_t> {
     let mut found = vec![pid];
     let mut next = 0;
     while let Some(&parent) = found.get(next) {

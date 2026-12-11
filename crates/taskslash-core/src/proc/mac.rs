@@ -48,7 +48,7 @@ pub(crate) fn group_members(pgid: libc::pid_t) -> Vec<libc::pid_t> {
 
 /// `pid` and every process under it, children found with `proc_listchildpids` from `pid` down,
 /// each once. A process reparented out of the tree (a double fork) is not under it.
-pub(crate) fn tree(pid: libc::pid_t) -> Vec<libc::pid_t> {
+pub fn tree(pid: libc::pid_t) -> Vec<libc::pid_t> {
     let mut pids = vec![pid];
     let mut next = 0;
     while let Some(&parent) = pids.get(next) {
