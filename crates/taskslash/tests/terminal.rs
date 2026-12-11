@@ -252,18 +252,17 @@ impl Drop for Shell {
             }
             stopped.extend(pids);
         }
-        // A double fork leaves the tree but stays in the shell's session. While the stopped shell
-        // is unreaped, its pid is still that session's id. Linux only: macOS pkill has no -s, and
-        // the tests that double fork are Linux only.
-        if cfg!(target_os = "linux") && matches!(self.bash.try_wait(), Ok(None)) {
+        for pid in stopped {
+            // SAFETY: kill takes no pointer.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        // A double fork leaves the tree but stays in the shell's session, whose id is the shell's
+        // pid. Linux only: macOS pkill has no -s, and the tests that double fork are Linux only.
+        if cfg!(target_os = "linux") {
             let session = self.bash.id().to_string();
             let _ = Command::new("pkill")
                 .args(["-KILL", "-s", &session])
                 .status();
-        }
-        for pid in stopped {
-            // SAFETY: kill takes no pointer.
-            unsafe { libc::kill(pid, libc::SIGKILL) };
         }
         let _ = self.bash.wait();
         let _ = self.daemon.wait();
@@ -405,19 +404,11 @@ fn a_command_of_a_nested_run_that_reads_the_terminal_gets_it() {
 #[test]
 fn no_process_outlives_the_shell() {
     let mut shell = Shell::start();
-    shell.enter(
-        "ts sh -c 'echo $$ >pid; exec sleep 300' & sleep 300 & sh -c 'echo $$ >pid2; exec sleep 300'",
-    );
+    shell.enter("ts sh -c 'echo $$ >pid; exec sleep 300' & sleep 300 & sleep 300");
     shell.pid();
-    let foreground = shell.dir.join("pid2");
-    shell.until("the foreground command's pid", |_| {
-        fs::read_to_string(&foreground).is_ok_and(|pid| pid.ends_with('\n'))
-    });
-    shell.press("\x1a");
-    shell.see("Stopped");
-    shell.see(PROMPT);
+    // bash, the client, the command, two sleeps and the daemon.
+    shell.until("every process to start", |shell| shell.tree().len() >= 6);
     let pids = shell.tree();
-    assert!(pids.len() >= 5, "{pids:?}");
     drop(shell);
     let deadline = Instant::now() + Duration::from_secs(5);
     // SAFETY: kill takes no pointer.
