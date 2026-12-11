@@ -80,12 +80,21 @@ fn the_recent_rate_is_over_the_newest_window() {
 }
 
 #[test]
-fn only_a_plain_job_leading_its_own_group_is_measured_by_group() {
-    // A moon target shares the client's group: measuring it would count the client.
-    assert_eq!(group_to_measure(Launch::Plain, false, 42, true), None);
-    assert_eq!(group_to_measure(Launch::Plain, true, 42, true), Some(42));
+fn a_plain_job_on_macos_is_measured_by_group_or_by_tree() {
+    assert_eq!(
+        what_to_measure(Launch::Plain, true, 42, true),
+        Some(Measure::Group(42))
+    );
+    // A moon target shares the client's group: the tree from its pid leaves the client out.
+    assert_eq!(
+        what_to_measure(Launch::Plain, false, 42, true),
+        Some(Measure::Tree(42))
+    );
     // Off macOS, or on a scope, the cgroup (or nothing) measures it.
-    assert_eq!(group_to_measure(Launch::Plain, true, 42, false), None);
-    assert_eq!(group_to_measure(Launch::Scope, true, 42, true), None);
-    assert_eq!(group_to_measure(Launch::Plain, true, 0, true), None);
+    assert_eq!(what_to_measure(Launch::Plain, true, 42, false), None);
+    assert_eq!(what_to_measure(Launch::Plain, false, 42, false), None);
+    assert_eq!(what_to_measure(Launch::Scope, true, 42, true), None);
+    assert_eq!(what_to_measure(Launch::Scope, false, 42, true), None);
+    assert_eq!(what_to_measure(Launch::Plain, true, 0, true), None);
+    assert_eq!(what_to_measure(Launch::Plain, false, -1, true), None);
 }

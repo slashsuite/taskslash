@@ -116,7 +116,7 @@ fn a_run_is_measured_by_its_process_group() {
     }
     let said = fs::read_to_string(dir.join("daemon.log")).unwrap();
     assert!(
-        said.contains("taskslash run jobs are measured by process group"),
+        said.contains("jobs are measured by process group, moon targets by process tree"),
         "{said}"
     );
 

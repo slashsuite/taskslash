@@ -103,10 +103,16 @@ impl Sampler {
         Self { stop, thread, live }
     }
 
-    /// Samples process group `pgid` every 250 ms until `finish`, from its pids'
-    /// `proc_pid_rusage`. An empty group only skips that sample.
+    /// Samples the processes `what` names every 250 ms until `finish`, from their pids'
+    /// `proc_pid_rusage`: a process group, or the tree under a root pid. The group leader or the
+    /// root is the leader whose reaped children count. An empty sample is skipped.
     #[cfg(target_os = "macos")]
-    fn start_group(pgid: u32) -> Self {
+    fn start_procs(what: Measure) -> Self {
+        let (Measure::Group(leader) | Measure::Tree(leader)) = what;
+        let read = move || match what {
+            Measure::Group(pgid) => mac::read_group(pgid),
+            Measure::Tree(root) => mac::read_tree(root),
+        };
         let (stop, stopped) = mpsc::channel::<()>();
         let live = LiveReading::default();
         let shared = Arc::clone(&live);
@@ -114,12 +120,12 @@ impl Sampler {
             let t0 = Instant::now();
             let mut readings = group::Group::new(mac::timebase(), shared);
             loop {
-                let sample = mac::read_group(pgid);
-                readings.take(pgid, &sample, t0.elapsed().as_secs_f64());
+                let sample = read();
+                readings.take(leader, &sample, t0.elapsed().as_secs_f64());
                 if stopped.recv_timeout(INTERVAL) != Err(RecvTimeoutError::Timeout) {
                     // One more reading on the way out.
-                    let sample = mac::read_group(pgid);
-                    readings.take(pgid, &sample, t0.elapsed().as_secs_f64());
+                    let sample = read();
+                    readings.take(leader, &sample, t0.elapsed().as_secs_f64());
                     break;
                 }
             }
@@ -216,28 +222,43 @@ impl Readings {
     }
 }
 
-/// The process group to measure once a job's command reports it is running: its pid, when the
-/// command leads a group of its own (`group`), it ran on the plain path, and this platform measures
-/// by group (`by_group`, macOS). A moon target shares the client's group, so it is never measured
-/// this way: the client would count too.
-pub fn group_to_measure(launch: Launch, group: bool, pid: i32, by_group: bool) -> Option<u32> {
-    if launch != Launch::Plain || !group || !by_group {
-        return None;
-    }
-    u32::try_from(pid).ok().filter(|&pid| pid > 0)
+/// How a running job's processes are measured on macOS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Measure {
+    /// By the process group the command leads, this pid: it also sees a process that left the tree.
+    Group(u32),
+    /// By the process tree under the command's pid, walked at each sample: a command that shares
+    /// its client's group (a moon target), so the client is never counted. A process that leaves
+    /// the tree (a double fork) or lives under one interval is not seen.
+    Tree(u32),
 }
 
-/// A sampler on the process group of a plain job's command, as `group_to_measure` decides; `None`
-/// off macOS.
+/// How to measure a job once its command reports it is running: on the plain path on a platform
+/// that measures processes (`by_process`, macOS), by its group when the command leads one
+/// (`group`), else by the tree under its pid. A scope launch (its cgroup measures it) or another
+/// platform: `None`.
+pub fn what_to_measure(launch: Launch, group: bool, pid: i32, by_process: bool) -> Option<Measure> {
+    if launch != Launch::Plain || !by_process {
+        return None;
+    }
+    let pid = u32::try_from(pid).ok().filter(|&pid| pid > 0)?;
+    Some(if group {
+        Measure::Group(pid)
+    } else {
+        Measure::Tree(pid)
+    })
+}
+
+/// A sampler on a plain job's processes, as `what_to_measure` decides; `None` off macOS.
 #[cfg(target_os = "macos")]
-pub fn group_sampler(launch: Launch, group: bool, pid: i32) -> Option<Sampler> {
-    group_to_measure(launch, group, pid, true).map(Sampler::start_group)
+pub fn process_sampler(launch: Launch, group: bool, pid: i32) -> Option<Sampler> {
+    what_to_measure(launch, group, pid, true).map(Sampler::start_procs)
 }
 
 /// Off macOS a plain job is not measured.
 #[cfg(not(target_os = "macos"))]
-pub fn group_sampler(launch: Launch, group: bool, pid: i32) -> Option<Sampler> {
-    group_to_measure(launch, group, pid, false)?;
+pub fn process_sampler(launch: Launch, group: bool, pid: i32) -> Option<Sampler> {
+    what_to_measure(launch, group, pid, false)?;
     None
 }
 
