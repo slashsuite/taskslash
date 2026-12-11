@@ -201,10 +201,12 @@ impl Shell {
     }
 
     /// The shell, the daemon and every process under either.
-    fn tree(&self) -> Vec<libc::pid_t> {
-        [&self.bash, &self.daemon]
-            .iter()
-            .flat_map(|child| taskslash_core::process_tree(child.id().cast_signed()))
+    /// Leaves out one already reaped: its pid may be another process's by now.
+    fn tree(&mut self) -> Vec<libc::pid_t> {
+        [&mut self.bash, &mut self.daemon]
+            .into_iter()
+            .filter_map(|child| matches!(child.try_wait(), Ok(None)).then(|| child.id()))
+            .flat_map(|pid| taskslash_core::process_tree(pid.cast_signed()))
             .collect()
     }
 
@@ -234,6 +236,14 @@ impl Drop for Shell {
                 unsafe { libc::kill(pid, libc::SIGSTOP) };
             }
             stopped.extend(pids);
+        }
+        // A double fork leaves the tree but stays in the shell's session. While the stopped shell
+        // is unreaped, its pid is still that session's id.
+        if matches!(self.bash.try_wait(), Ok(None)) {
+            let session = self.bash.id().to_string();
+            let _ = Command::new("pkill")
+                .args(["-KILL", "-s", &session])
+                .status();
         }
         for pid in stopped {
             // SAFETY: kill takes no pointer.
@@ -380,7 +390,7 @@ fn a_command_of_a_nested_run_that_reads_the_terminal_gets_it() {
 fn no_process_outlives_the_shell() {
     let mut shell = Shell::start();
     shell.enter(
-        "ts sh -c 'echo $ >pid; exec sleep 300' & sleep 300 & sh -c 'echo $ >pid2; exec sleep 300'",
+        "ts sh -c 'echo $$ >pid; exec sleep 300' & sleep 300 & sh -c 'echo $$ >pid2; exec sleep 300'",
     );
     shell.pid();
     let foreground = shell.dir.join("pid2");
