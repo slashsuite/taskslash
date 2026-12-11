@@ -11,8 +11,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod common;
-// Linux only: only the orphan tests, which are Linux only, read the launch path.
-#[cfg(target_os = "linux")]
 #[path = "common/session.rs"]
 mod session;
 
@@ -466,15 +464,41 @@ fn no_wait_with_a_timeout_or_a_zero_timeout_is_a_usage_error() {
     }
 }
 
-// Linux only: it reads /proc and runs setsid, and macOS stops an orphaned command in a later slice.
-#[cfg(target_os = "linux")]
-/// Whether `pid` has ended: no such process, a zombie its parent has yet to reap, or one being
-/// reaped (`X`, for the moment between the two).
+/// Whether `pid` has ended: `kill(pid, 0)` finds no such process, or `ps` shows a zombie its
+/// parent has yet to reap. Anything it cannot read panics, so it never calls a live process gone.
 fn gone(pid: &str) -> bool {
-    fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
-        stat.rsplit_once(") ")
-            .is_some_and(|(_, rest)| rest.starts_with(['Z', 'X', 'x']))
-    })
+    let number: libc::pid_t = pid.parse().unwrap_or_else(|_| panic!("not a pid: {pid}"));
+    // SAFETY: signal 0 only checks that the process exists.
+    if unsafe { libc::kill(number, 0) } != 0 {
+        let error = std::io::Error::last_os_error();
+        assert_eq!(
+            error.raw_os_error(),
+            Some(libc::ESRCH),
+            "kill -0 {pid}: {error}"
+        );
+        return true;
+    }
+    let out = Command::new("ps")
+        .args(["-o", "stat=", "-p", pid])
+        .output()
+        .unwrap_or_else(|e| panic!("could not run ps: {e}"));
+    let stat = String::from_utf8_lossy(&out.stdout);
+    let stat = stat.trim();
+    // The process may end between kill and ps: then ps lists nothing, and kill must agree.
+    if stat.is_empty() && !out.status.success() {
+        // SAFETY: as above.
+        let ended = unsafe { libc::kill(number, 0) } != 0;
+        assert!(
+            ended && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH),
+            "ps found no {pid}, but it is still there"
+        );
+        return true;
+    }
+    assert!(
+        stat.starts_with(|c: char| c.is_ascii_uppercase()),
+        "ps -o stat= -p {pid} gave {stat:?}"
+    );
+    stat.starts_with('Z')
 }
 
 /// A `taskslash run` killed before its command ends: the daemon stops the command (the shell and
@@ -482,8 +506,6 @@ fn gone(pid: &str) -> bool {
 /// `sleep` that left the command's process group, which only the scope still holds. The test hook
 /// holds the client for a second between forking the command and telling the daemon its pid, so a
 /// command let run before then writes its pids, and is killed, inside that window.
-// Linux only: it reads /proc and runs setsid, and macOS stops an orphaned command in a later slice.
-#[cfg(target_os = "linux")]
 fn a_run_whose_client_is_killed_has_its_command_stopped(launch: Option<&str>) {
     let daemon = Daemon::start_on(&format!("orphan-{}", launch.unwrap_or("default")), launch);
     let shell = daemon.dir.join("shell");
@@ -492,7 +514,7 @@ fn a_run_whose_client_is_killed_has_its_command_stopped(launch: Option<&str>) {
     // The escaped sleep writes its own pid once it has left the group, so a stop that comes as soon
     // as all three pids are known cannot catch it still in the group.
     let script = format!(
-        "setsid sh -c 'echo $$ > {}; exec sleep 600' & sleep 600 & echo $! > {}; echo $$ > {}; wait",
+        "perl -MPOSIX -e 'setsid; exec @ARGV' -- sh -c 'echo $$ > {}; exec sleep 600' & sleep 600 & echo $! > {}; echo $$ > {}; wait",
         escaped.display(),
         sleep.display(),
         shell.display()
@@ -557,15 +579,11 @@ fn a_run_whose_client_is_killed_has_its_command_stopped(launch: Option<&str>) {
     );
 }
 
-// Linux only: it reads /proc and runs setsid, and macOS stops an orphaned command in a later slice.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_run_whose_client_is_killed_has_its_command_stopped_on_the_machines_path() {
     a_run_whose_client_is_killed_has_its_command_stopped(None);
 }
 
-// Linux only: it reads /proc and runs setsid, and macOS stops an orphaned command in a later slice.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_run_whose_client_is_killed_has_its_command_stopped_on_the_plain_path() {
     a_run_whose_client_is_killed_has_its_command_stopped(Some("plain"));

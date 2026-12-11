@@ -31,6 +31,7 @@ mod moon_run;
 pub mod order;
 mod phases;
 pub mod plugin;
+mod proc;
 pub mod procfs;
 pub mod protocol;
 pub mod sampler;
