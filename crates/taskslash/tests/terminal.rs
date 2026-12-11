@@ -238,8 +238,9 @@ impl Drop for Shell {
             stopped.extend(pids);
         }
         // A double fork leaves the tree but stays in the shell's session. While the stopped shell
-        // is unreaped, its pid is still that session's id.
-        if matches!(self.bash.try_wait(), Ok(None)) {
+        // is unreaped, its pid is still that session's id. Linux only: macOS pkill has no -s, and
+        // the tests that double fork are Linux only.
+        if cfg!(target_os = "linux") && matches!(self.bash.try_wait(), Ok(None)) {
             let session = self.bash.id().to_string();
             let _ = Command::new("pkill")
                 .args(["-KILL", "-s", &session])
