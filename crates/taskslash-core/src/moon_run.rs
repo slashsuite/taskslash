@@ -294,6 +294,9 @@ fn exec(
 ) -> io::Result<(ExitStatus, bool)> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let filters = filter.map(|filter| filter.start(2)).transpose()?;
+    if let Some(filters) = &filters {
+        stop.filters(filters.iter().map(filter::Running::pid).collect());
+    }
     // moon shares this process's group, so a cancel signals moon and what it started. Held before
     // exec until the daemon knows its pid, so a client killed in between leaves no moon running.
     let mut child = spawn_gated(&mut command, stop, false)?;

@@ -24,6 +24,8 @@ pub(super) struct Orphan {
     /// The scope's cgroup directory.
     pub scope: Option<PathBuf>,
     pub process: Option<Started>,
+    /// The command's filters, each leading a process group of its own.
+    pub filters: Vec<Started>,
 }
 
 /// The process the client started, with its start time, so a pid used again by another process is
@@ -144,6 +146,16 @@ impl Orphan {
         }
     }
 
+    /// Kills each filter's process group at once, skipping one whose pid another process has now;
+    /// how many were still there to kill.
+    pub(super) fn kill_filters(&self) -> usize {
+        self.filters
+            .iter()
+            .filter(|filter| filter.alive())
+            .inspect(|filter| filter.signal(libc::SIGKILL))
+            .count()
+    }
+
     fn scope_pids(&self) -> Vec<libc::pid_t> {
         let Some(dir) = &self.scope else {
             return Vec::new();
@@ -240,6 +252,7 @@ mod tests {
         let (shell, sleep) = stubborn(true);
         let orphan = Orphan {
             scope: None,
+            filters: Vec::new(),
             process: Started::new(shell, true),
         };
         let clock = Instant::now();
@@ -273,6 +286,7 @@ mod tests {
         thread::spawn(move || child.wait());
         let orphan = Orphan {
             scope: None,
+            filters: Vec::new(),
             process: Started::new(shell, false),
         };
         assert_eq!(orphan.stop(Duration::from_secs(5)), Stopped::Terminated);
@@ -302,6 +316,7 @@ mod tests {
             let other = sleeper();
             let orphan = Orphan {
                 scope: None,
+                filters: Vec::new(),
                 process: Some(Started {
                     pid: other,
                     since: info(other).and_then(|i| i.since).map(|s| s + 1),
@@ -336,6 +351,7 @@ mod tests {
         assert!(group_has_members(leader));
         let orphan = Orphan {
             scope: None,
+            filters: Vec::new(),
             process: started,
         };
         assert_eq!(orphan.stop(Duration::from_secs(5)), Stopped::Terminated);
@@ -359,11 +375,43 @@ mod tests {
         let pid = sleeper();
         let orphan = Orphan {
             scope: None,
+            filters: Vec::new(),
             process: Started::new(pid, true),
         };
         assert_eq!(
             orphan.stop(Duration::from_secs(u64::MAX)),
             Stopped::Terminated
         );
+    }
+
+    #[test]
+    fn the_filters_are_killed_and_a_reused_pid_among_them_is_left_alone() {
+        let (shell, sleep) = stubborn(true);
+        let filter = sleeper();
+        let other = sleeper();
+        let orphan = Orphan {
+            scope: None,
+            process: Started::new(shell, true),
+            filters: vec![
+                Started::new(filter, true).unwrap(),
+                Started {
+                    pid: other,
+                    since: info(other).and_then(|i| i.since).map(|s| s + 1),
+                    group: true,
+                },
+            ],
+        };
+        assert_eq!(orphan.kill_filters(), 1);
+        assert_eq!(orphan.stop(Duration::ZERO), Stopped::Killed);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !(gone(filter) && gone(shell) && gone(sleep)) {
+            assert!(
+                Instant::now() < deadline,
+                "the filter or the command outlived the stop"
+            );
+            thread::sleep(POLL);
+        }
+        assert!(!gone(other), "a reused pid was signalled");
+        signal(other, libc::SIGKILL);
     }
 }

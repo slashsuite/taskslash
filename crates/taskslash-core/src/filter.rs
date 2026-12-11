@@ -55,8 +55,9 @@ impl Filter {
         }
     }
 
-    /// Starts `count` processes of the filter, one per output stream of a command. Each is killed
-    /// when the calling thread ends, so call it on the thread that waits for the command.
+    /// Starts `count` processes of the filter, one per output stream of a command. On Linux each is
+    /// killed when the calling thread ends, so call it on the thread that waits for the command;
+    /// everywhere the daemon kills them when the client dies, once `Stop::filters` has their pids.
     pub(crate) fn start(&self, count: usize) -> io::Result<Vec<Running>> {
         (0..count)
             .map(|_| self.start_one())
@@ -81,9 +82,9 @@ impl Filter {
         // async-signal-safe calls.
         unsafe {
             command.pre_exec(move || {
-                // A killed client cannot end its filters. The kernel sends this when the thread
-                // that forked ends, not the process. macOS has no such signal, so there a filter
-                // can outlive a client killed with SIGKILL.
+                // A killed client cannot end its filters: the daemon kills them, as the client
+                // told it their pids. On Linux the kernel also sends this when the thread that
+                // forked ends, not the process; macOS has no such signal.
                 #[cfg(target_os = "linux")]
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0 {
                     return Err(io::Error::last_os_error());
@@ -119,7 +120,8 @@ impl Filter {
     }
 }
 
-/// A started filter. Dropped before it was reaped, it is killed with its whole process group.
+/// A started filter. Dropped before it was reaped, it is killed with its whole process group; should
+/// the client die, the daemon kills that group.
 pub(crate) struct Running {
     child: Child,
     /// Non-blocking, so a filter that does not read never holds the loop that times it.
@@ -131,6 +133,11 @@ pub(crate) struct Running {
 }
 
 impl Running {
+    /// Its pid, which is also its process group's id.
+    pub(crate) fn pid(&self) -> libc::pid_t {
+        libc::pid_t::try_from(self.child.id()).unwrap_or(0)
+    }
+
     /// Whether it has exited, and if so whether with code 0. It is left unreaped, so its process
     /// group's id cannot become another's before `kill` has used it.
     fn exited(&self) -> Option<bool> {

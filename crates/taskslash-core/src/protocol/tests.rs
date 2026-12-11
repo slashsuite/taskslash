@@ -285,12 +285,30 @@ fn running_round_trips() {
         job: 7,
         pid: 4321,
         group: true,
+        filters: Vec::new(),
     };
     let mut wire = Vec::new();
     send(&mut wire, &running).unwrap();
     assert_eq!(
         String::from_utf8_lossy(&wire),
         "{\"type\":\"running\",\"job\":7,\"pid\":4321,\"group\":true}\n"
+    );
+    assert_eq!(receive(&mut wire.as_slice()).unwrap(), Some(running));
+}
+
+#[test]
+fn running_with_filters_round_trips() {
+    let running = ClientMessage::Running {
+        job: 7,
+        pid: 4321,
+        group: false,
+        filters: vec![4322, 4323],
+    };
+    let mut wire = Vec::new();
+    send(&mut wire, &running).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&wire),
+        "{\"type\":\"running\",\"job\":7,\"pid\":4321,\"group\":false,\"filters\":[4322,4323]}\n"
     );
     assert_eq!(receive(&mut wire.as_slice()).unwrap(), Some(running));
 }

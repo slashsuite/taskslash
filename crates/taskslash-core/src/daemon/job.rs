@@ -255,6 +255,7 @@ impl Daemon {
                 Launch::Plain => None,
             },
             process: None,
+            filters: Vec::new(),
         };
         let start = DaemonMessage::Start {
             job: id,
@@ -277,8 +278,17 @@ impl Daemon {
         let reported = sent.ok().and_then(|()| {
             loop {
                 match receive(reader).ok().flatten() {
-                    Some(ClientMessage::Running { job, pid, group }) if job == id => {
+                    Some(ClientMessage::Running {
+                        job,
+                        pid,
+                        group,
+                        filters,
+                    }) if job == id => {
                         orphan.process = Started::new(pid, group);
+                        orphan.filters = filters
+                            .into_iter()
+                            .filter_map(|filter| Started::new(filter, true))
+                            .collect();
                         if sampler.is_none()
                             && let Some(group) = measure::process_sampler(self.launch, group, pid)
                         {
@@ -304,8 +314,13 @@ impl Daemon {
                 let grace = lock(&link)
                     .cancel
                     .map_or(orphan::GRACE, |(_, grace_s)| Duration::from_secs(grace_s));
+                // Its filters hold no work worth a grace: their output has nowhere to go.
+                let filters = orphan.kill_filters();
                 let stopped = orphan.stop(grace);
-                eprintln!("job {id}: its client went away; {}", stopped.as_str());
+                eprintln!(
+                    "job {id}: its client went away; {}; {filters} filter(s) killed",
+                    stopped.as_str()
+                );
                 (None, None, None)
             }
         };

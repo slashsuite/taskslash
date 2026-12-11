@@ -228,8 +228,7 @@ wait",
     );
     let sleeper = fs::read_to_string(daemon.dir.join("sleeper")).unwrap();
     wait_for("the filter's child to be gone", 5, || {
-        let stat = fs::read_to_string(format!("/proc/{}/stat", sleeper.trim()));
-        stat.map_or(true, |s| s.contains(") Z ")).then_some(())
+        filter::gone(&sleeper).then_some(())
     });
 }
 
@@ -362,7 +361,8 @@ fn a_caller_that_stops_reading_ends_the_command_by_sigpipe_with_no_marker() {
     }
 }
 
-// Linux only: on macOS a filter can outlive a client killed with SIGKILL (no parent-death signal).
+// Linux only: once the filter has failed, the client finds a caller that left by polling its stdout,
+// and on macOS poll reports no POLLERR or POLLHUP for a pipe whose reader is gone.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_caller_that_leaves_after_the_filter_failed_ends_the_command_as_with_no_filter() {

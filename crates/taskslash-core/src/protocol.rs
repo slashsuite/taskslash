@@ -7,7 +7,7 @@
 //! written. An EOF (or anything else) before `exited` ends the job as dropped: the daemon stops
 //! what is left of the command (its scope's processes, else the process group or tree `running`
 //! named) with SIGTERM, then SIGKILL after 10 s, and only then ends the job, whose row has no exit
-//! code.
+//! code. The filters `running` named are killed with SIGKILL at once, before the command's grace.
 //!
 //! A query: the client sends `history`; the daemon answers `runs` (the key's estimate and its runs)
 //! and closes. Or it sends `keys`; the daemon answers `keys` (every key with runs, newest first). Or it sends `status`; the daemon answers `status` (the machine's latest snapshot, the
@@ -128,8 +128,15 @@ pub enum ClientMessage {
     },
     /// The job's command started as process `pid`, leading a process group of its own when
     /// `group`. Sent once, before `exited`, so the daemon can stop the command when the client
-    /// goes away without sending `exited`.
-    Running { job: u64, pid: i32, group: bool },
+    /// goes away without sending `exited`. `filters` are the pids of the command's filters, each
+    /// leading a process group of its own, which the daemon kills when the client goes away.
+    Running {
+        job: u64,
+        pid: i32,
+        group: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        filters: Vec<i32>,
+    },
     /// The job's command has exited with `code`. A moon target's job also says whether moon
     /// replayed it from cache and the hash moon ran it under.
     Exited {
