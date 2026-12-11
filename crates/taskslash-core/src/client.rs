@@ -326,13 +326,14 @@ pub(crate) fn run_job(
     let listening = listen(reader, id, Arc::clone(&stop));
     // So the daemon can stop the command should this client die before it says how it ended.
     if let Some(mut to_daemon) = announce.then(|| daemon.try_clone().ok()).flatten() {
-        stop.announce(move |pid, group| {
+        stop.announce(move |pid, group, filters| {
             let _ = send(
                 &mut to_daemon,
                 &ClientMessage::Running {
                     job: id,
                     pid,
                     group,
+                    filters,
                 },
             );
         });

@@ -361,8 +361,6 @@ fn a_caller_that_stops_reading_ends_the_command_by_sigpipe_with_no_marker() {
     }
 }
 
-// Linux only: on macOS a filter can outlive a client killed with SIGKILL (no parent-death signal).
-#[cfg(target_os = "linux")]
 #[test]
 fn a_caller_that_leaves_after_the_filter_failed_ends_the_command_as_with_no_filter() {
     let daemon = Daemon::with_filter("exit 0");

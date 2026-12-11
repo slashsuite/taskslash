@@ -550,6 +550,9 @@ pub(crate) struct Stop {
     asked: AtomicBool,
 }
 
+/// Told the command's pid, whether it leads a group, and its filters' pids.
+type Announce = dyn FnOnce(libc::pid_t, bool, Vec<libc::pid_t>) + Send;
+
 #[derive(Default)]
 struct StopState {
     /// The process to signal, and whether it leads a process group of its own (signal the group,
@@ -559,7 +562,9 @@ struct StopState {
     pending: Option<Duration>,
     ended: bool,
     /// Told the command's pid and whether it leads a group, once, when it starts.
-    announce: Option<Box<dyn FnOnce(libc::pid_t, bool) + Send>>,
+    announce: Option<Box<Announce>>,
+    /// The pids of the command's filters, told with the command's pid.
+    filters: Vec<libc::pid_t>,
 }
 
 impl StopState {
@@ -626,27 +631,38 @@ impl Stop {
         });
     }
 
-    /// Has `announce` told the command's pid, and whether it leads a group, when it starts.
-    pub(crate) fn announce(&self, announce: impl FnOnce(libc::pid_t, bool) + Send + 'static) {
+    /// Has `announce` told the command's pid, whether it leads a group, and its filters' pids, when
+    /// it starts.
+    pub(crate) fn announce(
+        &self,
+        announce: impl FnOnce(libc::pid_t, bool, Vec<libc::pid_t>) + Send + 'static,
+    ) {
         self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .announce = Some(Box::new(announce));
     }
 
+    /// The command's filters started as `pids`: told with the command's pid, so the daemon can kill
+    /// them should the client die.
+    pub(crate) fn filters(&self, pids: Vec<libc::pid_t>) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .filters = pids;
+    }
+
     /// Tells `announce` the command's pid now, if it has not been told yet: before the command is
     /// let run, so the daemon knows what to stop should the client die in between.
     fn announce_now(&self, pid: libc::pid_t, group: bool) {
-        let announce = self
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .announce
-            .take();
+        let (announce, filters) = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            (state.announce.take(), state.filters.clone())
+        };
         if let Some(announce) = announce {
             #[cfg(debug_assertions)]
             pause_before_announce();
-            announce(pid, group);
+            announce(pid, group, filters);
         }
     }
 
@@ -971,6 +987,9 @@ pub(crate) fn run(
         2
     };
     let filters = filter.map(|filter| filter.start(outputs)).transpose()?;
+    if let Some(filters) = &filters {
+        stop.filters(filters.iter().map(filter::Running::pid).collect());
+    }
     // The stdin copy writes to a master of its own, which outlives the copy loop's.
     let to_master = master.as_ref().map(OwnedFd::try_clone).transpose()?;
     let forwarder = Forwarder::start(master.as_ref().map(OwnedFd::try_clone).transpose()?, stop);
@@ -1409,7 +1428,7 @@ mod tests {
         let ran_first = Arc::new(Mutex::new(None));
         {
             let (ran_first, marker) = (Arc::clone(&ran_first), marker.clone());
-            stop.announce(move |pid, group| {
+            stop.announce(move |pid, group, _| {
                 assert!(group);
                 assert!(pid > 1);
                 thread::sleep(Duration::from_millis(300));
@@ -1445,7 +1464,7 @@ mod tests {
                 thread::sleep(delay);
                 let stop = Arc::new(Stop::default());
                 let held = Arc::clone(&spans);
-                stop.announce(move |_, group| {
+                stop.announce(move |_, group, _| {
                     assert!(!group);
                     let from = Instant::now();
                     thread::sleep(Duration::from_millis(200));
