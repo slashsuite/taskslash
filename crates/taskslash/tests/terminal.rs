@@ -383,6 +383,10 @@ fn no_process_outlives_the_shell() {
         "ts sh -c 'echo $ >pid; exec sleep 300' & sleep 300 & sh -c 'echo $ >pid2; exec sleep 300'",
     );
     shell.pid();
+    let foreground = shell.dir.join("pid2");
+    shell.until("the foreground command's pid", |_| {
+        fs::read_to_string(&foreground).is_ok_and(|pid| pid.ends_with('\n'))
+    });
     shell.press("\x1a");
     shell.see("Stopped");
     shell.see(PROMPT);
