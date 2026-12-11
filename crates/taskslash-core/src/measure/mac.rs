@@ -1,4 +1,5 @@
-//! Reading a process group on macOS: its pids from `proc_listpgrppids`, each one's counters from
+//! Reading a process group, or the process tree under a pid, on macOS: pids from
+//! `proc_listpgrppids` or `proc_listchildpids`, each one's counters from
 //! `proc_pid_rusage(RUSAGE_INFO_V2)`.
 
 use super::group::Usage;
@@ -102,31 +103,37 @@ fn usage(pid: libc::pid_t) -> Option<Usage> {
 #[cfg(test)]
 mod tests {
     use super::read_tree;
-    use std::process::Command;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
     use std::thread;
     use std::time::Duration;
 
     #[test]
     fn the_tree_reading_sees_a_busy_child_of_its_root() {
-        // A shell whose child spins; the shell itself only waits.
+        // A shell whose child spins; the shell prints the child's pid and only waits.
         let mut parent = Command::new("/bin/sh")
-            .args(["-c", "yes > /dev/null & wait"])
+            .args(["-c", "yes > /dev/null & echo $!; wait"])
+            .stdout(Stdio::piped())
             .spawn()
             .expect("start sh");
         let root = parent.id();
+        let mut line = String::new();
+        BufReader::new(parent.stdout.take().expect("stdout"))
+            .read_line(&mut line)
+            .expect("read the child's pid");
+        let child: u32 = line.trim().parse().expect("a pid");
         thread::sleep(Duration::from_millis(500));
         let sample = read_tree(root);
-        for &(pid, _) in &sample {
-            if pid != root {
-                // SAFETY: a plain kill of a pid this test started.
-                unsafe { libc::kill(libc::pid_t::try_from(pid).unwrap_or(0), libc::SIGKILL) };
-            }
-        }
+        // Killed whatever the reading found, so a failing test leaves nothing spinning.
+        // SAFETY: a plain kill of a pid this test started.
+        unsafe { libc::kill(libc::pid_t::try_from(child).unwrap_or(0), libc::SIGKILL) };
         parent.kill().ok();
         parent.wait().ok();
         assert!(sample.iter().any(|&(pid, _)| pid == root), "{sample:?}");
-        let child = sample.iter().find(|&&(pid, _)| pid != root);
-        let (_, usage) = child.unwrap_or_else(|| panic!("no child in {sample:?}"));
+        let (_, usage) = sample
+            .iter()
+            .find(|&&(pid, _)| pid == child)
+            .unwrap_or_else(|| panic!("no child {child} in {sample:?}"));
         assert!(usage.cpu_ticks > 0, "{sample:?}");
         // The test process (the root's parent) is not in its tree.
         assert!(sample.iter().all(|&(pid, _)| pid != std::process::id()));
