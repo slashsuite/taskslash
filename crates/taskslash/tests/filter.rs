@@ -586,16 +586,48 @@ fn a_ctrl_z_or_ctrl_backslash_typed_while_the_filter_finishes_does_nothing() {
     }
 }
 
+/// `screen` with each `\r\r\n` made `\r\n` on macOS, and as it is elsewhere. With ONLCR on, the macOS
+/// kernel queues the `\r` of a `\n` and then finds the pty's output queue full; the write sleeps and
+/// expands that `\n` again, so the reader gets `\r\r\n`. A plain Python pty running `seq 1 20000` with
+/// a slow reader showed it in 200 of 200 runs on a loaded Mac, with no TaskSlash in the path.
+fn kernel_crs_dropped(screen: Vec<u8>) -> Vec<u8> {
+    if !cfg!(target_os = "macos") {
+        return screen;
+    }
+    let mut out = Vec::with_capacity(screen.len());
+    for &byte in &screen {
+        if byte == b'\n' && out.ends_with(b"\r\r") {
+            out.pop();
+        }
+        out.push(byte);
+    }
+    out
+}
+
 #[test]
 fn a_terminal_gets_the_same_bytes_from_a_late_filter_as_with_none() {
     let daemon = Daemon::with_filter("cat >held.$$; sleep 1; exec cat held.$$");
     for script in ["stty raw; seq 1 20000", "seq 1 20000"] {
         let mut job = daemon.job(script);
-        let late = Typed::start(&job, false).end();
-        let plain = Typed::start(job.env_remove("TASKSLASH_FILTER"), false).end();
+        let late = kernel_crs_dropped(Typed::start(&job, false).end());
+        let plain =
+            kernel_crs_dropped(Typed::start(job.env_remove("TASKSLASH_FILTER"), false).end());
         assert!(plain.ends_with(b"20000\n") || plain.ends_with(b"20000\r\n"));
         let sizes = (late.len(), plain.len());
-        assert!(late == plain, "{script}: late and plain bytes {sizes:?}");
+        let at = late
+            .iter()
+            .zip(&plain)
+            .position(|(a, b)| a != b)
+            .unwrap_or(late.len().min(plain.len()));
+        let near = |s: &[u8]| {
+            String::from_utf8_lossy(&s[at.saturating_sub(20)..(at + 20).min(s.len())]).into_owned()
+        };
+        assert!(
+            late == plain,
+            "{script}: late and plain bytes {sizes:?}, first differ at {at}: late {:?}, plain {:?}",
+            near(&late),
+            near(&plain)
+        );
     }
 }
 
