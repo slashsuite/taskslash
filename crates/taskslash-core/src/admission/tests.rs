@@ -178,6 +178,21 @@ fn writes_block_on_their_own() {
 }
 
 #[test]
+fn machine_writes_alone_hold_a_writer() {
+    // Writes TaskSlash does not run, such as a sampler reading 200 MiB/s from the disks on macOS:
+    // with no running job they are all unmanaged and fill the 150 MiB/s budget.
+    let mut m = machine();
+    m.io.disks[0].write_mib_s = 200.0;
+    let outside = unmanaged(&m, &Use::default());
+    assert_eq!(outside.write_mib_s, 200.0);
+    let mut candidate = demand(0.1);
+    candidate.estimate.write_mib_s = 1.0;
+    let decision = check(&m, &outside, &[], &candidate, &Limits::default());
+    let (resource, needs, ..) = resource_of(&decision);
+    assert_eq!((resource, needs), (Resource::Write, 1.0));
+}
+
+#[test]
 fn a_job_too_big_to_ever_fit_starts_alone() {
     let m = machine();
     assert_eq!(decide(&m, &[], &demand(12.0)), Decision::Start);
