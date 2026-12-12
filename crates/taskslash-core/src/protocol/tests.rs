@@ -416,3 +416,45 @@ fn why_json_for_a_running_job_names_the_mark_only_when_set() {
         "{\"kind\":\"running\",\"quiet_s\":720,\"possibly_stuck\":true,\"stuck_after_s\":600}\n"
     );
 }
+
+#[test]
+fn exited_round_trips_with_and_without_cpu_and_an_old_one_parses() {
+    let with = ClientMessage::Exited {
+        job: 3,
+        code: 0,
+        cached: None,
+        moon_hash: None,
+        cpu_usec: Some(1_500_000),
+    };
+    let text = serde_json::to_string(&with).unwrap();
+    assert_eq!(
+        text,
+        "{\"type\":\"exited\",\"job\":3,\"code\":0,\"cpu_usec\":1500000}"
+    );
+    assert_eq!(serde_json::from_str::<ClientMessage>(&text).unwrap(), with);
+    let without = ClientMessage::Exited {
+        job: 3,
+        code: 1,
+        cached: Some(true),
+        moon_hash: None,
+        cpu_usec: None,
+    };
+    let text = serde_json::to_string(&without).unwrap();
+    assert!(!text.contains("cpu_usec"), "{text}");
+    assert_eq!(
+        serde_json::from_str::<ClientMessage>(&text).unwrap(),
+        without
+    );
+    let old: ClientMessage =
+        serde_json::from_str("{\"type\":\"exited\",\"job\":3,\"code\":2}").unwrap();
+    assert_eq!(
+        old,
+        ClientMessage::Exited {
+            job: 3,
+            code: 2,
+            cached: None,
+            moon_hash: None,
+            cpu_usec: None,
+        }
+    );
+}

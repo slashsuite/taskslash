@@ -14,7 +14,10 @@ waits says what it waits for.
 
 **On macOS** (Apple silicon) the daemon samples the machine through `sysctl` and the Mach host
 calls, and runs every job as a plain child. A `taskslash run` job is measured by its process group
-(`proc_pid_rusage` every 250 ms) and a moon target by its process tree, so their estimates learn. It gates on the CPU budget and on memory (the memory budget, the kernel's memory pressure
+(`proc_pid_rusage` every 250 ms) and a moon target by its process tree, so their estimates learn. A
+`taskslash run` job's CPU is the larger of the sampled sum and the leader's rusage at exit, its
+reaped descendants included, so a process the leader never reaps (a double fork, a background job
+left running) may be missed. It gates on the CPU budget and on memory (the memory budget, the kernel's memory pressure
 level, which counts as `some avg10` 0, 10 or 50, and free memory) and on CPU pressure, a stand-in
 from load (see `*.pressure` below); it has no I/O pressure gate, but the disk-write budget counts the disks' writes from IOKit. An efficiency core counts for half a thread, so the CPU budget is
 85% of the performance cores plus 0.5 times the efficiency cores. A filter can outlive a client
