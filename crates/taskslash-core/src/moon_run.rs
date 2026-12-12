@@ -260,6 +260,7 @@ fn run_node(asked: &Asked, node: &Node) -> End {
         let report = Report {
             cached: Some(cached),
             moon_hash: last_hash(root, node),
+            cpu_usec: None,
         };
         Ok((status, report))
     });

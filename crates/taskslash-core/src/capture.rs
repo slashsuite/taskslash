@@ -942,14 +942,16 @@ impl Drop for Caller {
 
 /// Runs `command` to its end with its output copied to the caller and into `log`, forwarding
 /// signals to it and restoring the caller's terminal after; `stop` cancels it. With a `filter`, each
-/// output goes through one first. Returns how it ended; an `Err` means it never started. `phases` gets `launch`, `command` and `drain`.
+/// output goes through one first. Returns how it ended and the CPU it used in microseconds, its
+/// reaped descendants included; an `Err` means it never started. `phases` gets `launch`, `command`
+/// and `drain`.
 pub(crate) fn run(
     mut command: Command,
     mut log: Option<File>,
     stop: &Arc<Stop>,
     phases: Option<&Phases>,
     filter: Option<&Filter>,
-) -> io::Result<ExitStatus> {
+) -> io::Result<(ExitStatus, u64)> {
     let pty = is_tty(libc::STDOUT_FILENO);
     let stdin_tty = is_tty(libc::STDIN_FILENO);
     let mut caller = Caller {
@@ -1326,14 +1328,18 @@ fn say_hung_up() {
 /// Waits for `pid` to end. When it stops for want of the terminal, it gets it if the client's group
 /// has it. When it stops otherwise (Ctrl-Z), the client gives the terminal back and stops its own
 /// group the same way; when continued, it continues the command. When it wants a terminal that
-/// nothing can bring to the client's group, it is hung up, and killed if it asks again.
-fn wait(pid: libc::pid_t, caller: &Caller, forwarder: &Forwarder) -> io::Result<ExitStatus> {
+/// nothing can bring to the client's group, it is hung up, and killed if it asks again. Also returns
+/// the CPU the command used in microseconds, from its rusage at the reap, which counts the children
+/// it reaped.
+fn wait(pid: libc::pid_t, caller: &Caller, forwarder: &Forwarder) -> io::Result<(ExitStatus, u64)> {
     let mut hung_up = false;
     let mut late_hangups = LATE_HANGUPS;
     loop {
         let mut status = 0;
-        // SAFETY: waits for our own child; `status` is written.
-        let reaped = unsafe { libc::waitpid(pid, &raw mut status, libc::WUNTRACED) };
+        // SAFETY: an all-zero rusage is valid.
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        // SAFETY: waits for our own child; `status` and `usage` are written.
+        let reaped = unsafe { libc::wait4(pid, &raw mut status, libc::WUNTRACED, &raw mut usage) };
         if reaped < 0 {
             let e = io::Error::last_os_error();
             if e.kind() == io::ErrorKind::Interrupted {
@@ -1406,8 +1412,16 @@ fn wait(pid: libc::pid_t, caller: &Caller, forwarder: &Forwarder) -> io::Result<
             }
             continue;
         }
-        return Ok(ExitStatus::from_raw(status));
+        return Ok((ExitStatus::from_raw(status), cpu_usec(&usage)));
     }
+}
+
+/// The user and system CPU of `usage`, in microseconds.
+fn cpu_usec(usage: &libc::rusage) -> u64 {
+    let usec = |t: libc::timeval| {
+        u64::try_from(t.tv_sec).unwrap_or(0) * 1_000_000 + u64::try_from(t.tv_usec).unwrap_or(0)
+    };
+    usec(usage.ru_utime) + usec(usage.ru_stime)
 }
 
 /// How many times a hung-up command that asks for the terminal again is hung up once more before it

@@ -138,7 +138,8 @@ pub enum ClientMessage {
         filters: Vec<i32>,
     },
     /// The job's command has exited with `code`. A moon target's job also says whether moon
-    /// replayed it from cache and the hash moon ran it under.
+    /// replayed it from cache and the hash moon ran it under. `cpu_usec` is the command's CPU
+    /// from its rusage at exit, its reaped descendants included, when the client read it.
     Exited {
         job: u64,
         code: i32,
@@ -146,6 +147,8 @@ pub enum ClientMessage {
         cached: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         moon_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cpu_usec: Option<u64>,
     },
     /// Ask for the recorded runs of `key`, newest first: at most `limit` (20 when not given), and
     /// only those whose submitter is `within` or whose submitter's directory name is, when given.

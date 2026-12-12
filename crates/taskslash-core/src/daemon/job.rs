@@ -240,6 +240,8 @@ impl Daemon {
         if let Some(sampler) = &sampler {
             self.scheduler().set_live(id, sampler.live());
         }
+        // Whether the sampler reads processes, which miss what ended between samples.
+        let mut by_process = false;
         let log = log.to_string_lossy().into_owned();
         self.events.publish(JobEvent::Started {
             job: id,
@@ -294,6 +296,7 @@ impl Daemon {
                         {
                             self.scheduler().set_live(id, group.live());
                             sampler = Some(group);
+                            by_process = true;
                         }
                     }
                     Some(ClientMessage::Exited {
@@ -301,13 +304,14 @@ impl Daemon {
                         code,
                         cached,
                         moon_hash,
-                    }) if job == id => break Some((code, cached, moon_hash)),
+                        cpu_usec,
+                    }) if job == id => break Some((code, cached, moon_hash, cpu_usec)),
                     _ => break None,
                 }
             }
         });
-        let (exit_code, cached, moon_hash) = match reported {
-            Some((code, cached, moon_hash)) => (Some(code), cached, moon_hash),
+        let (exit_code, cached, moon_hash, reported_cpu) = match reported {
+            Some((code, cached, moon_hash, cpu_usec)) => (Some(code), cached, moon_hash, cpu_usec),
             None => {
                 // The client went without saying how its command ended. A cancel already under way
                 // keeps the grace it gave.
@@ -321,7 +325,7 @@ impl Daemon {
                     "job {id}: its client went away; {}; {filters} filter(s) killed",
                     stopped.as_str()
                 );
-                (None, None, None)
+                (None, None, None, None)
             }
         };
         // Remembered as ending while the scheduler is still locked, so `logs <n>` always finds it.
@@ -338,7 +342,11 @@ impl Daemon {
             return;
         };
         let wall_ms = u64::try_from(running.clock.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let cost = sampler.map_or_else(Cost::default, Sampler::finish);
+        let cost = measure::with_reported_cpu(
+            sampler.map_or_else(Cost::default, Sampler::finish),
+            reported_cpu,
+            by_process,
+        );
         match exit_code {
             Some(code) => eprintln!("job {id} exited {code}"),
             None => eprintln!("job {id} dropped"),

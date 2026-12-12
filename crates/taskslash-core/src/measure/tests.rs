@@ -98,3 +98,52 @@ fn a_plain_job_on_macos_is_measured_by_group_or_by_tree() {
     assert_eq!(what_to_measure(Launch::Plain, true, 0, true), None);
     assert_eq!(what_to_measure(Launch::Plain, false, -1, true), None);
 }
+
+fn sampled(cpu_usec: Option<u64>) -> Cost {
+    Cost {
+        cpu_usec,
+        peak_cpu_5s: Some(1.5),
+        peak_mem_bytes: Some(7),
+        written_bytes: Some(9),
+    }
+}
+
+#[test]
+fn reported_cpu_wins_when_larger_and_the_sample_when_larger() {
+    assert_eq!(
+        with_reported_cpu(sampled(Some(800)), Some(1_000), true),
+        sampled(Some(1_000))
+    );
+    assert_eq!(
+        with_reported_cpu(sampled(Some(1_200)), Some(1_000), true),
+        sampled(Some(1_200))
+    );
+}
+
+#[test]
+fn no_reported_cpu_keeps_the_sample() {
+    assert_eq!(
+        with_reported_cpu(sampled(Some(800)), None, true),
+        sampled(Some(800))
+    );
+}
+
+#[test]
+fn no_sample_takes_the_reported_cpu() {
+    assert_eq!(
+        with_reported_cpu(sampled(None), Some(1_000), true),
+        sampled(Some(1_000))
+    );
+}
+
+#[test]
+fn a_cost_not_sampled_by_process_is_unchanged() {
+    assert_eq!(
+        with_reported_cpu(sampled(Some(800)), Some(1_000), false),
+        sampled(Some(800))
+    );
+    assert_eq!(
+        with_reported_cpu(sampled(None), Some(1_000), false),
+        sampled(None)
+    );
+}

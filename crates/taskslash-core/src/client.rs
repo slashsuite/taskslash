@@ -183,8 +183,15 @@ pub fn run(
     };
     let phases = Phases::from_env();
     let ran = run_job(socket, &job, phases.as_ref(), |command, log, stop| {
-        capture::run(command, log, stop, phases.as_ref(), filter.as_ref())
-            .map(|status| (status, Report::default()))
+        capture::run(command, log, stop, phases.as_ref(), filter.as_ref()).map(
+            |(status, cpu_usec)| {
+                let report = Report {
+                    cpu_usec: Some(cpu_usec),
+                    ..Report::default()
+                };
+                (status, report)
+            },
+        )
     })
     .map(|(code, _)| code);
     if let Some(phases) = &phases {
@@ -212,6 +219,8 @@ pub(crate) struct Job<'a> {
 pub(crate) struct Report {
     pub cached: Option<bool>,
     pub moon_hash: Option<String>,
+    /// The command's CPU in microseconds from its rusage at exit, its reaped descendants included.
+    pub cpu_usec: Option<u64>,
 }
 
 /// Submits `job` on a connection of its own, waits for admission, has `exec` run the prepared
@@ -368,6 +377,7 @@ pub(crate) fn run_job(
         code,
         cached: report.cached,
         moon_hash: report.moon_hash.clone(),
+        cpu_usec: report.cpu_usec,
     };
     let reply = match send(&mut daemon, &exited) {
         Ok(()) => listening

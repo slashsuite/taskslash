@@ -249,6 +249,21 @@ pub fn what_to_measure(launch: Launch, group: bool, pid: i32, by_process: bool) 
     })
 }
 
+/// A job's cost with the CPU its client read from the command's rusage at exit (`reported`, its
+/// reaped descendants included). Processes sampled every 250 ms (`by_process`) miss what ran after
+/// the last sample, so the CPU is the larger of the two; the rusage misses a process the command
+/// never reaped. Without `by_process` (a cgroup counts everything) the cost is kept as it is.
+pub fn with_reported_cpu(cost: Cost, reported: Option<u64>, by_process: bool) -> Cost {
+    if !by_process {
+        return cost;
+    }
+    let cpu_usec = match (cost.cpu_usec, reported) {
+        (Some(sampled), Some(reported)) => Some(sampled.max(reported)),
+        (sampled, reported) => sampled.or(reported),
+    };
+    Cost { cpu_usec, ..cost }
+}
+
 /// A sampler on a plain job's processes, as `what_to_measure` decides; `None` off macOS.
 #[cfg(target_os = "macos")]
 pub fn process_sampler(launch: Launch, group: bool, pid: i32) -> Option<Sampler> {
