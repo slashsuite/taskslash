@@ -293,16 +293,25 @@ fn in_session(session: libc::pid_t) -> Vec<libc::pid_t> {
     pids
 }
 
-/// Whether process `pid` is stopped.
-// Linux only: only the Linux-only tests use it.
-#[cfg(target_os = "linux")]
-fn stopped(pid: &str) -> bool {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
-    stat.contains(") T ")
+/// What `ps -o <columns>` says of process `pid`, one word per column.
+fn ps(pid: &str, columns: &str) -> Vec<String> {
+    let out = Command::new("ps")
+        .args(["-o", columns, "-p", pid])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
 }
 
-// Linux only: macOS terminal and job control (pty, process groups, SIGTTIN) come in a later slice.
-#[cfg(target_os = "linux")]
+/// Whether process `pid` is stopped.
+fn stopped(pid: &str) -> bool {
+    ps(pid, "stat=")
+        .first()
+        .is_some_and(|stat| stat.starts_with('T'))
+}
+
 #[test]
 fn a_backgrounded_run_leaves_the_terminal_to_the_shell() {
     for mut shell in [Shell::start(), Shell::with_filter(LATE)] {
@@ -322,8 +331,6 @@ fn a_backgrounded_run_leaves_the_terminal_to_the_shell() {
     }
 }
 
-// Linux only: macOS terminal and job control (pty, process groups, SIGTTIN) come in a later slice.
-#[cfg(target_os = "linux")]
 #[test]
 fn bg_continues_a_command_that_only_stopped_in_part() {
     let mut shell = Shell::start();
@@ -364,8 +371,6 @@ fn a_pager_shows_the_first_page_and_q_gives_the_prompt() {
     }
 }
 
-// Linux only: macOS terminal and job control (pty, process groups, SIGTTIN) come in a later slice.
-#[cfg(target_os = "linux")]
 #[test]
 fn ctrl_z_in_a_pager_stops_the_run_before_and_after_the_command_ends() {
     // A command that never ends, and one that has ended with more than the pager's pipe holds (64 KiB)
@@ -408,8 +413,9 @@ fn a_command_that_reads_the_terminal_gets_it() {
     shell.stops_a_sleep();
 }
 
-// Linux only: macOS terminal and job control (pty, process groups, SIGTTIN) come in a later slice.
-#[cfg(target_os = "linux")]
+// Not on macOS yet: after the client's own SIGTTIN stop is continued, the client stops again with
+// the command still stopped, so the read never gets the terminal. Its cause is still open.
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn a_command_of_a_nested_run_that_reads_the_terminal_gets_it() {
     let mut shell = Shell::start();
@@ -467,8 +473,9 @@ fn a_key_for_a_pager_that_lost_the_terminal_does_not_stop_the_run() {
     assert!(!shell.screen().contains("Stopped"), "{:?}", shell.screen());
 }
 
-// Linux only: macOS terminal and job control (pty, process groups, SIGTTIN) come in a later slice.
-#[cfg(target_os = "linux")]
+// Not on macOS yet: after the client's own SIGTTIN stop is continued, the client stops again with
+// the command still stopped, so the read never gets the terminal. Its cause is still open.
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn a_backgrounded_command_that_reads_the_terminal_gets_it_after_fg() {
     let mut shell = Shell::start();
@@ -558,8 +565,6 @@ fn an_orphaned_command_is_hung_up_when_nobody_reads_stderr() {
     });
 }
 
-// Linux only: macOS terminal and job control (pty, process groups, SIGTTIN) come in a later slice.
-#[cfg(target_os = "linux")]
 #[test]
 fn two_runs_of_the_foreground_job_that_read_the_terminal_each_get_it() {
     // The script's group is orphaned both ways: it leads the terminal's session.
@@ -584,9 +589,8 @@ wait
         shell.enter(start);
         let first = shell.pid();
         shell.until("the first to have the terminal", |_| {
-            let stat = fs::read_to_string(format!("/proc/{first}/stat")).unwrap();
-            let fields: Vec<_> = stat.rsplit(") ").next().unwrap().split(' ').collect();
-            fields[0] == "S" && fields[2] == fields[5]
+            let fields = ps(&first, "stat=,pgid=,tpgid=");
+            fields.len() == 3 && fields[0].starts_with('S') && fields[1] == fields[2]
         });
         fs::remove_file(shell.dir.join("pid")).unwrap();
         fs::write(shell.dir.join("go"), "").unwrap();
@@ -603,8 +607,7 @@ wait
 }
 
 /// A password prompt as sudo and ssh write it, under `before`.
-// Linux only: only the Linux-only tests use it.
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "macos"))]
 fn asks_for_a_password(before: &str) {
     let mut shell = Shell::start();
     fs::write(
@@ -633,15 +636,17 @@ echo \"got $x\" | tr a-z A-Z"
     shell.answers();
 }
 
-// Linux only: macOS terminal and job control (pty, process groups, SIGTTIN) come in a later slice.
-#[cfg(target_os = "linux")]
+// Not on macOS: a background `tcsetattr` that SIGTTOU stopped fails with EINTR once continued, and
+// stty does not retry it, so `stty -echo` leaves echo on (plain bash job control does the same).
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn a_password_prompt_is_shown_and_read_without_echo() {
     asks_for_a_password("");
 }
 
-// Linux only: macOS terminal and job control (pty, process groups, SIGTTIN) come in a later slice.
-#[cfg(target_os = "linux")]
+// Not on macOS: a background `tcsetattr` that SIGTTOU stopped fails with EINTR once continued, and
+// stty does not retry it, so `stty -echo` leaves echo on (plain bash job control does the same).
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn a_program_that_stops_itself_after_it_was_given_the_terminal_goes_on() {
     // sudo and ssh catch the signal and then stop themselves with it, which can come after the
@@ -667,8 +672,6 @@ fn ctrl_c_and_ctrl_backslash_end_a_command_that_never_reads_the_terminal() {
     }
 }
 
-// Linux only: macOS terminal and job control (pty, process groups, SIGTTIN) come in a later slice.
-#[cfg(target_os = "linux")]
 #[test]
 fn ctrl_z_stops_the_command_and_fg_continues_it() {
     let mut shell = Shell::start();
@@ -694,8 +697,6 @@ fn ctrl_z_stops_the_command_and_fg_continues_it() {
     }
 }
 
-// Linux only: macOS terminal and job control (pty, process groups, SIGTTIN) come in a later slice.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_run_whose_terminal_closes_without_a_sighup_ends_with_its_command() {
     for to in ["| cat", ""] {

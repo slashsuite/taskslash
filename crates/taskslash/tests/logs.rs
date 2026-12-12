@@ -6,16 +6,10 @@
 use serde_json::Value;
 use std::fs;
 use std::io::Read;
-// Linux only: only the Linux-only tests use it.
-#[cfg(target_os = "linux")]
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
-// Linux only: only the Linux-only tests use it.
-#[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
-// Linux only: only the Linux-only tests use it.
-#[cfg(target_os = "linux")]
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -24,14 +18,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod common;
+#[path = "common/pty.rs"]
+mod pty;
 #[path = "common/session.rs"]
 mod session;
 
 const BIN: &str = env!("CARGO_BIN_EXE_taskslash");
 
 /// The launch paths every terminal and signal test runs on: the machine's own, and plain.
-// Linux only: only the Linux-only tests use it.
-#[cfg(target_os = "linux")]
 const LAUNCHES: [Option<&str>; 2] = [None, Some("plain")];
 
 /// A directory of its own under the temp dir: socket, database, logs. Removed on drop.
@@ -179,32 +173,9 @@ fn stdout_and_stderr_reach_the_callers_streams_and_the_log() {
     }
 }
 
-/// A pseudo-terminal for the test to be the caller's terminal: (master, slave).
-// Linux only: only the Linux-only tests use it.
-#[cfg(target_os = "linux")]
-fn open_pty() -> (OwnedFd, OwnedFd) {
-    let (mut master, mut slave) = (-1, -1);
-    // SAFETY: openpty writes two fds; null settings and size take the defaults.
-    let ok = unsafe {
-        libc::openpty(
-            &raw mut master,
-            &raw mut slave,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    };
-    assert_eq!(ok, 0, "openpty");
-    // SAFETY: two fresh fds nothing else owns.
-    unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) }
-}
-
-/// The settings of the terminal on `fd` that a run must leave as it found them.
-// Linux only: only the Linux-only tests use it.
-#[cfg(target_os = "linux")]
+/// The settings of the terminal whose master is `fd` (read from the master: macOS revokes the
+/// slave once the session that owned it has ended) that a run must leave as it found them.
 type Flags = libc::tcflag_t;
-// Linux only: only the Linux-only tests use it.
-#[cfg(target_os = "linux")]
 fn settings(fd: &OwnedFd) -> (Flags, Flags, Flags, Flags, Vec<u8>) {
     // SAFETY: tcgetattr writes one termios.
     let t = unsafe {
@@ -216,32 +187,15 @@ fn settings(fd: &OwnedFd) -> (Flags, Flags, Flags, Flags, Vec<u8>) {
 }
 
 /// `command` with the pseudo-terminal `slave` as its controlling terminal and its stdio.
-// Linux only: only the Linux-only tests use it.
-#[cfg(target_os = "linux")]
 fn on_terminal(command: &mut Command, slave: &OwnedFd) {
-    // `ioctl` takes a `c_ulong` request on macOS, where `TIOCSCTTY` is a `c_uint`.
-    #[cfg(target_os = "macos")]
-    const TIOCSCTTY: libc::c_ulong = libc::TIOCSCTTY as libc::c_ulong;
-    #[cfg(target_os = "linux")]
-    use libc::TIOCSCTTY;
     for set in [Command::stdin, Command::stdout, Command::stderr] {
         set(command, Stdio::from(slave.try_clone().unwrap()));
     }
-    // SAFETY: setsid and ioctl are async-signal-safe.
-    unsafe {
-        command.pre_exec(|| {
-            libc::setsid();
-            if libc::ioctl(0, TIOCSCTTY, 0) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    // SAFETY: `own_terminal` only makes async-signal-safe calls.
+    unsafe { command.pre_exec(pty::own_terminal) };
 }
 
 /// Reads `master` on a thread until the terminal's other end is closed.
-// Linux only: only the Linux-only tests use it.
-#[cfg(target_os = "linux")]
 fn drain(master: OwnedFd) -> thread::JoinHandle<Vec<u8>> {
     thread::spawn(move || {
         let mut file = fs::File::from(master);
@@ -257,25 +211,23 @@ fn drain(master: OwnedFd) -> thread::JoinHandle<Vec<u8>> {
     })
 }
 
-// Linux only: macOS terminal and job control (pty, process groups, SIGTTIN) come in a later slice.
-#[cfg(target_os = "linux")]
 #[test]
 fn under_a_terminal_the_command_sees_one_and_the_terminal_is_put_back() {
     for launch in LAUNCHES {
         let scratch = Scratch::new(launch);
         let _daemon = scratch.daemon(&[]);
-        let (master, slave) = open_pty();
-        let before = settings(&slave);
+        let (master, slave) = pty::terminal();
+        let before = settings(&master);
         let script = "test -t 1 && echo stdout-is-a-tty; printf '\\033[31mred\\033[0m\\n'";
         let mut command = scratch.command(&["run", "--", "sh", "-c", script]);
         on_terminal(&mut command, &slave);
-        let reading = drain(master);
+        let reading = drain(master.try_clone().unwrap());
         let status = command.status().unwrap();
         // It holds copies of the terminal, which would keep `reading` from ever ending.
         drop(command);
         assert_eq!(status.code(), Some(0), "{launch:?}");
         assert_eq!(
-            settings(&slave),
+            settings(&master),
             before,
             "{launch:?}: the terminal is as it was"
         );
@@ -292,20 +244,15 @@ fn under_a_terminal_the_command_sees_one_and_the_terminal_is_put_back() {
 }
 
 /// Waits up to 10 s for a `sleep` whose parent is `pid`: the command has started.
-// Linux only: only the Linux-only tests use it.
-#[cfg(target_os = "linux")]
 fn wait_for_sleep(pid: u32) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let found = fs::read_dir("/proc").unwrap().flatten().any(|entry| {
-            let stat = fs::read_to_string(entry.path().join("stat")).unwrap_or_default();
-            // `<pid> (<comm>) <state> <ppid> ...`
-            let Some((comm, rest)) = stat.split_once(") ") else {
-                return false;
-            };
-            comm.ends_with("(sleep")
-                && rest.split_whitespace().nth(1) == Some(pid.to_string().as_str())
-        });
+        let found = Command::new("pgrep")
+            .args(["-P", &pid.to_string(), "sleep"])
+            .output()
+            .unwrap()
+            .status
+            .success();
         if found {
             return;
         }
@@ -317,8 +264,6 @@ fn wait_for_sleep(pid: u32) {
     }
 }
 
-// Linux only: it finds the command through /proc.
-#[cfg(target_os = "linux")]
 #[test]
 fn sigint_to_the_client_reaches_the_command_on_pipes_and_on_a_terminal() {
     for launch in LAUNCHES {
@@ -327,7 +272,7 @@ fn sigint_to_the_client_reaches_the_command_on_pipes_and_on_a_terminal() {
             let _daemon = scratch.daemon(&[]);
             let script = "echo started; exec sleep 30";
             let mut command = scratch.command(&["run", "--", "sh", "-c", script]);
-            let (reading, slave) = match terminal.then(open_pty) {
+            let (reading, slave) = match terminal.then(pty::terminal) {
                 Some((master, slave)) => {
                     on_terminal(&mut command, &slave);
                     (Some(drain(master)), Some(slave))

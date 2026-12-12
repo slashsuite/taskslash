@@ -586,8 +586,6 @@ fn a_ctrl_z_or_ctrl_backslash_typed_while_the_filter_finishes_does_nothing() {
     }
 }
 
-// Linux only: macOS terminal and job control (pty, process groups, SIGTTIN) come in a later slice.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_terminal_gets_the_same_bytes_from_a_late_filter_as_with_none() {
     let daemon = Daemon::with_filter("cat >held.$$; sleep 1; exec cat held.$$");
