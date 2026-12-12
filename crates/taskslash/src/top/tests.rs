@@ -274,6 +274,15 @@ fn the_screen_shows_the_strip_a_waiting_reason_and_the_pane_title() {
         "{text}"
     );
     assert!(text.contains("job 2 slow: waiting"), "{text}");
+    let mut two = status(vec![], vec![]);
+    two.machine.cpu.performance_cores = Some(4);
+    two.machine.cpu.efficiency_cores = Some(6);
+    two.machine.cpu.performance_busy = Some(0.6);
+    two.machine.cpu.efficiency_busy = Some(0.2);
+    assert_eq!(
+        strip(&two)[0],
+        "cpu 42% busy on 16 threads, P 60% E 20%, pressure 0.00   load 3.50 2.00 1.00"
+    );
     assert!(
         text.contains("waiting: cpu pressure 90% over the 40% gate"),
         "{text}"
