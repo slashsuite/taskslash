@@ -454,6 +454,28 @@ fn sigterm_ends_a_filter_that_prints_without_end() {
     ends_an_endless_filter(|_, run, _| signal(run, libc::SIGTERM));
 }
 
+/// The shell in [`Typed`]: runs its arguments as its foreground job, in a process group of its own,
+/// and exits with the job's code, 128+N when signal N killed or stopped it. Not `bash -c 'set -m'`:
+/// the parent and the child both call setpgid there, and Apple's bash 3.2 can print `child setpgid
+/// (N to N): Operation not permitted` onto the terminal. Here only the child does, before its exec.
+const JOB_SHELL: &str = "
+import os, signal, sys
+pid = os.fork()
+if pid == 0:
+    os.setpgid(0, 0)
+    signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+    os.tcsetpgrp(0, os.getpid())
+    for s in (signal.SIGTTOU, signal.SIGPIPE, signal.SIGXFSZ):
+        signal.signal(s, signal.SIG_DFL)
+    os.execvp(sys.argv[1], sys.argv[1:])
+_, status = os.waitpid(pid, os.WUNTRACED)
+if os.WIFSTOPPED(status):
+    sys.exit(128 + os.WSTOPSIG(status))
+if os.WIFSIGNALED(status):
+    sys.exit(128 + os.WTERMSIG(status))
+sys.exit(os.WEXITSTATUS(status))
+";
+
 /// A run as a shell's foreground job on a terminal of its own, with the terminal on stdin.
 struct Typed {
     shell: Child,
@@ -466,10 +488,10 @@ impl Typed {
     /// Starts `run`; `piped` sends its stdout elsewhere. A key that stops it ends the shell with 148.
     fn start(run: &Command, piped: bool) -> Self {
         let (master, slave) = pty::terminal();
-        // Job control: a group with no shell beside it in its session cannot be stopped by a key.
-        let mut command = Command::new("bash");
+        // Job control: a group with no parent beside it in its session cannot be stopped by a key.
+        let mut command = Command::new("python3");
         command
-            .args(["-c", "set -m; \"$@\"; exit $?", "bash"])
+            .args(["-c", JOB_SHELL])
             .arg(run.get_program())
             .args(run.get_args())
             .current_dir(run.get_current_dir().unwrap())

@@ -7,9 +7,13 @@ mod linux;
 mod mac;
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{group_members, info, tree};
+pub use linux::tree;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::{group_members, info};
 #[cfg(target_os = "macos")]
-pub(crate) use mac::{group_members, info, tree};
+pub use mac::tree;
+#[cfg(target_os = "macos")]
+pub(crate) use mac::{group_members, info};
 
 /// What a process is doing, as far as stopping it goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

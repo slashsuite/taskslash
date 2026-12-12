@@ -47,6 +47,7 @@ pub use client::{
 pub use daemon::serve;
 pub use moon::target_key;
 pub use moon_run::moon;
+pub use proc::tree as process_tree;
 pub use socket::socket_path;
 pub use store::{HISTORY_LIMIT, db_path};
 

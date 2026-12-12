@@ -185,8 +185,23 @@ impl Shell {
 
     /// Ctrl-Z still stops a program of the shell's.
     fn stops_a_sleep(&mut self) {
-        self.enter("sh -c 'echo up$((1+1)); exec sleep 30'");
+        let file = self.dir.join("sleep");
+        let _ = fs::remove_file(&file);
+        self.enter("sh -c 'echo $$ >sleep; echo up$((1+1)); exec sleep 30'");
         self.see("up2");
+        // The job can print before the shell gives it the terminal; a Ctrl-Z then goes to the shell.
+        let pid = fs::read_to_string(&file).unwrap().trim().to_owned();
+        self.until("the sleep to have the terminal", |_| {
+            let out = Command::new("ps")
+                .args(["-o", "pgid=,tpgid=", "-p", &pid])
+                .output()
+                .unwrap();
+            let groups: Vec<_> = String::from_utf8_lossy(&out.stdout)
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect();
+            groups.len() == 2 && groups[0] == groups[1]
+        });
         self.press("\x1a");
         self.see("Stopped");
         self.see(PROMPT);
@@ -198,6 +213,16 @@ impl Shell {
         let read = || fs::read_to_string(&file).unwrap_or_default();
         self.until("the command's pid", |_| read().ends_with('\n'));
         read().trim().to_owned()
+    }
+
+    /// The shell, the daemon and every process under either.
+    /// Leaves out one already reaped: its pid may be another process's by now.
+    fn tree(&mut self) -> Vec<libc::pid_t> {
+        [&mut self.bash, &mut self.daemon]
+            .into_iter()
+            .filter_map(|child| matches!(child.try_wait(), Ok(None)).then(|| child.id()))
+            .flat_map(|pid| taskslash_core::process_tree(pid.cast_signed()))
+            .collect()
     }
 
     fn jobs(&self) -> serde_json::Value {
@@ -212,15 +237,34 @@ impl Shell {
 
 impl Drop for Shell {
     fn drop(&mut self) {
-        // The daemon stops what a killed run leaves, so the runs go first: every process in the
-        // shell's session.
-        let session = self.bash.id().to_string();
-        let _ = Command::new("pkill")
-            .args(["-KILL", "-s", &session])
-            .status();
-        let _ = self.bash.kill();
+        // Every process under the shell and the daemon, stopped first so none forks or is
+        // reparented out of reach while the rest are found, then killed.
+        let mut stopped = Vec::new();
+        loop {
+            let mut pids = self.tree();
+            pids.retain(|pid| !stopped.contains(pid));
+            if pids.is_empty() {
+                break;
+            }
+            for &pid in &pids {
+                // SAFETY: kill takes no pointer.
+                unsafe { libc::kill(pid, libc::SIGSTOP) };
+            }
+            stopped.extend(pids);
+        }
+        for pid in stopped {
+            // SAFETY: kill takes no pointer.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        // A double fork leaves the tree but stays in the shell's session, whose id is the shell's
+        // pid. Linux only: macOS pkill has no -s, and the tests that double fork are Linux only.
+        if cfg!(target_os = "linux") {
+            let session = self.bash.id().to_string();
+            let _ = Command::new("pkill")
+                .args(["-KILL", "-s", &session])
+                .status();
+        }
         let _ = self.bash.wait();
-        let _ = self.daemon.kill();
         let _ = self.daemon.wait();
         let _ = fs::remove_dir_all(&self.dir);
     }
@@ -355,6 +399,25 @@ fn a_command_of_a_nested_run_that_reads_the_terminal_gets_it() {
     shell.see("got <line>");
     shell.see(PROMPT);
     shell.answers();
+}
+
+#[test]
+fn no_process_outlives_the_shell() {
+    let mut shell = Shell::start();
+    shell.enter("ts sh -c 'echo $$ >pid; exec sleep 300' & sleep 300 & sleep 300");
+    shell.pid();
+    // bash, the client, the command, two sleeps and the daemon.
+    shell.until("every process to start", |shell| shell.tree().len() >= 6);
+    let pids = shell.tree();
+    drop(shell);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    // SAFETY: kill takes no pointer.
+    let alive = |pid: &libc::pid_t| unsafe { libc::kill(*pid, 0) } == 0;
+    while pids.iter().any(alive) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let left: Vec<_> = pids.iter().filter(|pid| alive(pid)).collect();
+    assert!(left.is_empty(), "{left:?} outlived the shell");
 }
 
 #[test]
