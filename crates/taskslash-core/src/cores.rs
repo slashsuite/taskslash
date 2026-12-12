@@ -411,7 +411,7 @@ fn run_on(kind: Kind, kinds: &CoreKinds) -> Result<f64, String> {
                             x ^= x >> 7;
                             x ^= x << 17;
                         }
-                        std::hint::black_box(x);
+                        black_box(x);
                     }
                 })
             })
