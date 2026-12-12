@@ -577,7 +577,6 @@ fn sigint_passes_the_signal_on_and_leaves_no_worktree() {
         .spawn()
         .unwrap();
     // The two builds have run and the first warm-up is in its sleep once the marker is there.
-    // The fake waits on children before it, so a signal sent earlier can be lost in that wait.
     let deadline = Instant::now() + Duration::from_secs(20);
     while !fake.dir.join("sleeping").exists() {
         assert!(Instant::now() < deadline, "the warm-up never started");
