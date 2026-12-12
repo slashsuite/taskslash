@@ -230,9 +230,10 @@ fn a_runs_cpu_counts_the_short_children_its_leader_reaped() {
     let recorded = row["cpu_usec"].as_u64().unwrap_or(0) as f64 / 1e6;
     let ratio = recorded / children;
     eprintln!("children printed {children:.3} s, recorded {recorded:.3} s, ratio {ratio:.3}");
-    // Sampling alone reads about 0.89 to 0.95 here; the rusage at exit about 1.03.
+    // The rusage at exit holds every child's CPU in full (about 1.03 with the shell's own); sampling
+    // alone misses what ran after its last sample, about 0.89 to 0.97 here.
     assert!(
-        ratio >= 0.97,
+        ratio >= 0.99,
         "ratio {ratio:.3}, cpu_usec {}",
         row["cpu_usec"]
     );
