@@ -8,9 +8,10 @@
 //! The disks come from IOKit, as `iostat` reads them, with no privileges: the `Statistics` of each
 //! `IOBlockStorageDriver`, named by the BSD name of the whole disk under it (`disk0`). APFS volumes
 //! and synthesized containers have no driver of their own, so only physical disks show. A disk image
-//! (a mounted .dmg: an `AppleDiskImageDevice`, or a device whose `Physical Interconnect Location` is
-//! `File`) is skipped, as Linux skips loop devices. A virtual machine's own disk (a GitHub macOS
-//! runner's, `Virtual Interface` but not a file) is kept: it is the only disk the machine has.
+//! (a mounted .dmg: an `AppleDiskImageDevice` or `IODiskImageBlockStorageDeviceInKernel`, or a device
+//! whose `Physical Interconnect` is `Virtual Interface` or whose `Physical Interconnect Location` is
+//! `File`) is skipped, as Linux skips loop devices. A virtual machine's own disk is kept: a GitHub
+//! macOS runner's `disk0` is an `AppleVirtIODiskStorageDevice` at location `Internal`, its only disk.
 //!
 //! `write_mib_s` is `Bytes (Write)` over the time between samples. `busy` is an estimate: the growth of
 //! `Total Time (Read)` plus `Total Time (Write)`, which sum each I/O's latency, over the elapsed time,
@@ -467,8 +468,8 @@ mod iokit {
         })
     }
 
-    /// Whether the device under `driver` is a disk image: an `AppleDiskImageDevice`, or one whose
-    /// interconnect is a file.
+    /// Whether the device under `driver` is a disk image: one of the two disk image device classes,
+    /// or one whose interconnect is a `Virtual Interface` or whose location is a `File`.
     fn is_disk_image(driver: IoObject) -> bool {
         let mut parent: IoObject = 0;
         // SAFETY: `driver` is live and `parent` a valid out-pointer.
@@ -476,13 +477,21 @@ mod iokit {
             return false;
         }
         let parent = Object(parent);
-        // SAFETY: `parent` is live and the class name a valid C string.
-        if unsafe { IOObjectConformsTo(parent.0, c"AppleDiskImageDevice".as_ptr()) } != 0 {
-            return true;
+        for class in [
+            c"AppleDiskImageDevice",
+            c"IODiskImageBlockStorageDeviceInKernel",
+        ] {
+            // SAFETY: `parent` is live and the class name a valid C string.
+            if unsafe { IOObjectConformsTo(parent.0, class.as_ptr()) } != 0 {
+                return true;
+            }
         }
-        property(parent.0, c"Protocol Characteristics")
-            .and_then(|p| get(&p, c"Physical Interconnect Location").and_then(string))
-            .is_some_and(|location| location == "File")
+        let Some(protocol) = property(parent.0, c"Protocol Characteristics") else {
+            return false;
+        };
+        let text = |key| get(&protocol, key).and_then(string);
+        text(c"Physical Interconnect").is_some_and(|i| i == "Virtual Interface")
+            || text(c"Physical Interconnect Location").is_some_and(|l| l == "File")
     }
 
     /// The BSD name of the whole disk the driver serves: its first child, the disk's `IOMedia`.

@@ -94,7 +94,6 @@ jobs:
       # The moon tests run the workspace's own moon.
       - run: bun install --frozen-lockfile
       - run: rustup toolchain install
-      - run: ioreg -c IOBlockStorageDriver -r -w0 -d1; ioreg -c IOBlockStorageDevice -r -w0 -d1; diskutil list
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # Every failing test at once, not only the first test binary's.
       - run: cargo test --workspace --locked --no-fail-fast

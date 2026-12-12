@@ -1,6 +1,6 @@
 # TaskSlash facts
 
-Checked against main at a933a4d on 2026-12-10.
+Checked against main at 7d9c0c8 on 2026-12-12.
 
 ## What it is
 TaskSlash stops builds and tests that start at the same time from overloading one computer: each one waits in a queue until your computer has capacity for it. It is early (alpha), version 0.1.0; `taskslash --version` also names the commit it was built from.
@@ -41,4 +41,4 @@ TaskSlash stops builds and tests that start at the same time from overloading on
 ## Where it runs
 - `linux-systemd`: Linux with a systemd user session, where jobs are measured; `bun scripts/install-service.ts` builds it from the repo with cargo and installs the daemon as a systemd user service.
 - `linux-no-systemd`: Linux without a systemd user session (a container or a CI runner), where jobs run unmeasured and only wall time and exit code are recorded.
-- `macos`: macOS on Apple silicon, where `taskslash run` jobs are measured by process group and moon targets by process tree; the memory peak is sampled, and CPU pressure is a stand-in from the load average over the machine's capacity. A job waits on the CPU budget, CPU pressure and memory but not on I/O; `bun scripts/install-service.ts` installs the daemon as a launchd user agent.
+- `macos`: macOS on Apple silicon, where `taskslash run` jobs are measured by process group and moon targets by process tree; the memory peak is sampled, and CPU pressure is a stand-in from the load average over the machine's capacity. the disks' busy share and write rate come from IOKit, so `taskslash status` lists each physical disk. A job waits on the CPU budget, CPU pressure, memory and the disk-write budget, but not on I/O pressure; `bun scripts/install-service.ts` installs the daemon as a launchd user agent.
