@@ -614,14 +614,17 @@ fn a_terminal_gets_the_same_bytes_from_a_late_filter_as_with_none() {
             kernel_crs_dropped(Typed::start(job.env_remove("TASKSLASH_FILTER"), false).end());
         assert!(plain.ends_with(b"20000\n") || plain.ends_with(b"20000\r\n"));
         let sizes = (late.len(), plain.len());
-        let at = late.iter().zip(&plain).position(|(a, b)| a != b);
+        let at = late
+            .iter()
+            .zip(&plain)
+            .position(|(a, b)| a != b)
+            .unwrap_or(late.len().min(plain.len()));
         let near = |s: &[u8]| {
-            let at = at.unwrap_or(s.len());
             String::from_utf8_lossy(&s[at.saturating_sub(20)..(at + 20).min(s.len())]).into_owned()
         };
         assert!(
             late == plain,
-            "{script}: late and plain bytes {sizes:?}, first differ at {at:?}: late {:?}, plain {:?}",
+            "{script}: late and plain bytes {sizes:?}, first differ at {at}: late {:?}, plain {:?}",
             near(&late),
             near(&plain)
         );
