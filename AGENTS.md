@@ -16,7 +16,7 @@ toolchain, so moon never downloads Bun or runs `bun install`. Keep it that way (
 | --- | --- | --- |
 | `engine` | `packages/engine` | the engine, a TypeScript library |
 | `core` | `crates/taskslash-core` | the engine, a Rust library: the socket protocol, the daemon and the `run` client |
-| `bin` | `crates/taskslash` | the `taskslash` binary (argv only, over `taskslash-core`) and its systemd user unit |
+| `bin` | `crates/taskslash` | the `taskslash` binary (argv only, over `taskslash-core`) and its systemd user unit (Linux) or launchd agent (macOS, written by `scripts/launchd.ts`) |
 | `floor` | `crates/taskslash-floor` | a bare pass-through and a start benchmark (`floor:bench`, not in the gate) |
 | `benchmark` | `crates/taskslash-benchmark` | the `taskslash benchmark` command plugin |
 | `redact` | `crates/taskslash-redact` | the secret redactor, a filter plugin (`taskslash-filter-redact`) |

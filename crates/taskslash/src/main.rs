@@ -106,7 +106,7 @@ enum Commands {
     /// no run feeds it (the kind is the newest run's). CPU and duration come from calm runs only:
     /// a calm run is one that ran while the machine was not under pressure (measured, with the
     /// machine's CPU `some avg10` at most 40 during the run). A cost the daemon could not measure
-    /// (no systemd user session) shows as `-`, and as null with `--json`.
+    /// (on Linux, no systemd user session) shows as `-`, and as null with `--json`.
     ///
     /// With no daemon running, it reads the database read-only and says so on stderr.
     History {
@@ -331,7 +331,11 @@ enum Commands {
     },
     /// Run the daemon that admits and records jobs. Runs until killed.
     ///
-    /// Normally runs as the systemd user unit: systemctl --user status taskslash
+    /// Normally runs as a user service.
+    ///
+    /// On Linux, the systemd user unit: systemctl --user status taskslash
+    ///
+    /// On macOS, the launchd agent: launchctl print gui/$(id -u)/taskslash
     Daemon,
     #[command(external_subcommand)]
     External(Vec<OsString>),

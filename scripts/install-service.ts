@@ -169,7 +169,9 @@ for (;;) {
   Bun.sleepSync(Math.min(READY_POLL_MS, Math.max(0, deadline - Date.now())));
 }
 
-// `taskslash --version` prints "taskslash <version>"; the version is its last word.
+// `taskslash --version` prints "taskslash <version> (<commit>)", or "taskslash <version>" for a
+// build outside git; everything after the first word is printed.
 const version =
-  step("taskslash --version", [BINARY, "--version"]).trim().split(/\s+/).at(-1) ?? "unknown";
+  step("taskslash --version", [BINARY, "--version"]).trim().split(/\s+/).slice(1).join(" ") ||
+  "unknown";
 process.stdout.write(`taskslash ${version} running\n`);

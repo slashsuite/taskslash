@@ -7,7 +7,7 @@ them: each command asks it for a slot, and it keeps the queue and the record of 
 
 Every feature, with where it lives in the source: [FEATURES.md](FEATURES.md). The words it uses: [GLOSSARY.md](GLOSSARY.md).
 
-This version runs each job in its own systemd scope, measures it, and records what it cost, and the
+On Linux this version runs each job in its own systemd scope, measures it, and records what it cost, and the
 daemon samples the whole machine once a second. From those records it estimates what each key will
 cost, and a job starts only when its estimate fits in the room the machine has left. A job that
 waits says what it waits for.
@@ -30,7 +30,7 @@ The proof that it works on a real desktop under load: [`docs/proof/phase-1.md`](
 ## Use
 
 ```bash
-taskslash daemon                          # run the daemon (normally under systemd, below)
+taskslash daemon                          # run the daemon (normally under systemd or launchd, below)
 taskslash run -- bun run test             # run a command as a job
 taskslash run --name gate -- sh -c 'exit 3'; echo $?   # 3
 taskslash run --kind browser --name visual -- bun run visual   # a cost class for its defaults
@@ -106,7 +106,7 @@ To keep secrets out of the log and the terminal, run jobs through a [filter](#fi
 A log holds stdout and stderr together, in the order the client read them, with nothing added. It
 is a file per job in `logs` beside the database (`~/.local/state/taskslash/logs/` by default, so
 `TASKSLASH_DB` moves it too), or in `$TASKSLASH_LOGS`. The daemon creates the directory with mode 0700 when it is missing (one that is already there keeps its mode), and each log is 0600.
-A log is named after the job's systemd unit, `taskslash-<daemon pid>-<job>.log`: job numbers start
+A log is named `taskslash-<daemon pid>-<job>.log` (on Linux, the name of the job's systemd unit): job numbers start
 again at 1 when the daemon restarts, and the pid keeps the names apart. `taskslash status --json`
 shows each running job's `log_path`, and `taskslash history --json` each run's (null for a run
 recorded before logs were kept).
@@ -244,7 +244,7 @@ keys like it on stderr. Inside a moon workspace, a key that has no runs and look
 it under; when that has runs they are shown, and `key: <repo>/<project>:<task>` goes first on stderr. A client newer than the daemon it talks to says so and asks you to reinstall
 the daemon.
 
-**Measurement needs a systemd user session.** The daemon checks once at startup whether
+**On Linux, measurement needs a systemd user session.** The daemon checks once at startup whether
 `systemd-run --user --scope` works. When it does, every job runs in a transient scope under
 `taskslash.slice` (on systemd 254 and newer with `--expand-environment=no`, so `$` in your command
 is left alone), and the daemon reads the scope's cgroup every 250 ms while it runs. When it does
@@ -612,7 +612,7 @@ the daemon answers `{"type":"subscribed","protocol":1}`, then one event line per
 listener hangs up. `taskslash events` prints only the event lines on stdout (on a terminal, one
 `listening for job events` line on stderr first, so an empty screen does not look hung), exits 0 when the daemon goes away
 and 1 when no daemon answers. The daemon starts no listener: run it yourself, or from a systemd unit
-of your own.
+or launchd agent of your own.
 
 ```bash
 taskslash events | jq -c 'select(.event.type == "finished" and .event.exit_code != 0)'
@@ -765,6 +765,12 @@ On Linux it installs a systemd user unit. On macOS it writes a launchd user agen
 `~/Library/LaunchAgents/taskslash.plist`, that launchd starts at login and again after a failed
 exit, bootstraps it into `gui/<uid>`, and waits for the daemon to answer `status`; when it does not,
 it shows the end of the log. `launchctl kickstart gui/$(id -u)/taskslash` starts it again.
+
+**On a Mac**, install the toolchains first. Install [rustup](https://rustup.rs) (not `brew install rust`),
+then run `rustup toolchain install` in the repo dir (see [Develop](#develop)). Install Bun, the version
+in `.tool-versions`. Then, from a login shell with `~/.cargo/bin` on `PATH` (`source ~/.cargo/env`),
+run `bun scripts/install-service.ts` from the repo dir. Do not use `sudo`: the installer writes only
+under `$HOME`.
 
 The same command also upgrades: rerun it after pulling a new `main`, and a job running during the restart keeps running but is not recorded.
 
