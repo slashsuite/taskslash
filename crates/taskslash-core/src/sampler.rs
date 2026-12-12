@@ -111,15 +111,15 @@ pub fn capacity(threads: usize, performance: Option<usize>, efficiency: Option<u
 
 /// Which CPUs are performance cores and which efficiency cores.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct CoreKinds {
-    pub performance: Vec<usize>,
-    pub efficiency: Vec<usize>,
+pub(crate) struct CoreKinds {
+    pub(crate) performance: Vec<usize>,
+    pub(crate) efficiency: Vec<usize>,
 }
 
 impl CoreKinds {
     /// The kinds among `allowed`; `None` when either kind has no allowed CPU, a one-kind machine.
     #[must_use]
-    pub fn among(&self, allowed: &[usize]) -> Option<Self> {
+    pub(crate) fn among(&self, allowed: &[usize]) -> Option<Self> {
         let keep = |cpus: &[usize]| -> Vec<usize> {
             cpus.iter()
                 .copied()
@@ -137,16 +137,16 @@ impl CoreKinds {
 /// The per-kind part of a [`Cpu`]: each kind's count and busy share, all `None` on a one-kind
 /// machine.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct KindShares {
-    pub performance_cores: Option<usize>,
-    pub efficiency_cores: Option<usize>,
-    pub performance_busy: Option<f64>,
-    pub efficiency_busy: Option<f64>,
+pub(crate) struct KindShares {
+    pub(crate) performance_cores: Option<usize>,
+    pub(crate) efficiency_cores: Option<usize>,
+    pub(crate) performance_busy: Option<f64>,
+    pub(crate) efficiency_busy: Option<f64>,
 }
 
 impl KindShares {
     /// The counts of `kinds` and the busy share `busy` gives for each kind's CPUs.
-    pub fn of(kinds: Option<&CoreKinds>, busy: impl Fn(&[usize]) -> f64) -> Self {
+    pub(crate) fn of(kinds: Option<&CoreKinds>, busy: impl Fn(&[usize]) -> f64) -> Self {
         kinds.map_or_else(Self::default, |k| Self {
             performance_cores: Some(k.performance.len()),
             efficiency_cores: Some(k.efficiency.len()),
@@ -245,11 +245,6 @@ impl ProcSampler {
     /// Reads which CPUs this process may use, which disks are physical, and which mounts to watch
     /// (`$HOME`, `$TMPDIR` and `/tmp`, one per file system).
     pub fn new() -> Self {
-        Self::with_sysfs(Path::new("/sys"))
-    }
-
-    /// As [`new`](Self::new), with the core kinds read under `sysfs` instead of `/sys`.
-    fn with_sysfs(sysfs: &Path) -> Self {
         let allowed = procfs::allowed_cpus(&read("/proc/self/status"));
         let mut disks: Vec<String> = fs::read_dir("/sys/block")
             .map(|dir| {
@@ -266,7 +261,7 @@ impl ProcSampler {
             .chain([PathBuf::from("/tmp")]);
         Self {
             allowed,
-            kinds: hybrid_kinds(sysfs),
+            kinds: hybrid_kinds(Path::new("/sys")),
             disks,
             mount_paths: one_per_device(wanted),
             previous: None,
@@ -475,8 +470,7 @@ mod tests {
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("cpus"), cpus).unwrap();
         }
-        let sampler = ProcSampler::with_sysfs(&root);
-        let kinds = sampler.kinds.clone().unwrap();
+        let kinds = hybrid_kinds(&root).unwrap();
         assert_eq!(kinds.performance, (0..8).collect::<Vec<_>>());
         assert_eq!(kinds.efficiency, (8..16).collect::<Vec<_>>());
         fs::remove_dir_all(&root).unwrap();

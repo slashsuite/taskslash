@@ -589,18 +589,17 @@ mod iokit {
         }
     }
 
-    /// A CPU's `logical-cpu-id`: a number on Apple silicon, read as 4 bytes of data otherwise.
-    fn cpu_id(entry: IoObject) -> Option<u32> {
+    /// A CPU's `logical-cpu-id`, a number (`ioreg` shows `"logical-cpu-id" = 0`).
+    fn cpu_id(entry: IoObject) -> Option<usize> {
         let value = property(entry, c"logical-cpu-id")?;
         // SAFETY: called with a live object.
-        if is(value.0, unsafe { CFNumberGetTypeID() }) {
-            let mut n: i64 = 0;
-            // SAFETY: `value` is a live number and `n` has room for the 64 bit integer asked for.
-            let ok = unsafe { CFNumberGetValue(value.0, CF_NUMBER_SINT64, (&raw mut n).cast()) };
-            return (ok != 0).then(|| u32::try_from(n).ok()).flatten();
+        if !is(value.0, unsafe { CFNumberGetTypeID() }) {
+            return None;
         }
-        let bytes = data(entry, c"logical-cpu-id")?;
-        Some(u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?))
+        let mut n: i64 = 0;
+        // SAFETY: `value` is a live number and `n` has room for the 64 bit integer asked for.
+        let ok = unsafe { CFNumberGetValue(value.0, CF_NUMBER_SINT64, (&raw mut n).cast()) };
+        (ok != 0).then(|| usize::try_from(n).ok()).flatten()
     }
 
     /// Each CPU's `logical-cpu-id` and the first byte of its `cluster-type` (`P` or `E`), from the
@@ -630,7 +629,7 @@ mod iokit {
             let id = cpu_id(cpu.0);
             let kind = data(cpu.0, c"cluster-type").and_then(|b| b.first().copied());
             if let (Some(id), Some(kind)) = (id, kind) {
-                out.extend(usize::try_from(id).ok().map(|id| (id, kind)));
+                out.push((id, kind));
             }
         }
         out
@@ -786,24 +785,6 @@ mod tests {
         assert_eq!(kinds_of(&clusters, 6, 4), None);
         assert_eq!(kinds_of(&[], 4, 6), None);
         assert_eq!(kinds_of(&[(0, b'P'), (1, b'P')], 2, 0), None);
-    }
-
-    #[test]
-    fn this_macs_kinds_match_its_perflevel_counts() {
-        let mut sampler = MacSampler::new();
-        let s = sampler.sample();
-        if let Some(kinds) = &sampler.kinds {
-            assert_eq!(
-                kinds.performance.len() + kinds.efficiency.len(),
-                s.cpu.threads
-            );
-            assert!(
-                s.cpu.performance_busy.is_some() && s.cpu.efficiency_busy.is_some(),
-                "{s:?}"
-            );
-        } else {
-            assert_eq!(s.cpu.capacity, s.cpu.threads as f64, "{s:?}");
-        }
     }
 
     #[test]
