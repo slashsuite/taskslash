@@ -51,9 +51,7 @@ def main():
         last_write = time.monotonic()
         for worker in workers:
             worker.join()
-        # A job's bytes written are read from /proc/<pid>/io, and only while the process is alive:
-        # writes after the last sample that saw it are lost. Stay alive HOLD seconds past the last
-        # write, so a sample sees the whole total even when the writes end just before exit.
+        # Writes after the last sample that saw this process would not be counted.
         time.sleep(max(0.0, HOLD - (time.monotonic() - last_write)))
     finally:
         os.remove(path)
