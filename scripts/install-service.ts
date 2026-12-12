@@ -4,7 +4,10 @@
  * systemd user unit on Linux and a launchd user agent on macOS.
  *
  * The steps run in order, and the first one that fails stops the script with exit 1 and the
- * failing command's output: cargo install the binary, then the service.
+ * failing command's output: cargo install the binary, then the service. Between the two it runs
+ * `taskslash cores --measure` (with no TASKSLASH_DB or XDG_STATE_HOME, so the weight goes beside the
+ * service's own database); a refusal there is a warning, not a failure, and the daemon then counts
+ * an efficiency core at the default 0.5.
  * - systemd: copy the unit into the user's systemd directory, daemon-reload, then restart the
  *   unit when it is active (an upgrade) or enable it now otherwise (a first install).
  * - launchd: write the agent's plist (`launchd.ts`) to ~/Library/LaunchAgents, take out the agent
@@ -99,6 +102,31 @@ liveStep("cargo install", [
   "--path",
   join(REPO_ROOT, "crates", "taskslash"),
 ]);
+
+/** The environment without the variables that move the database, so `cores.json` lands beside the service's. */
+function serviceEnv(): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value !== undefined && key !== "TASKSLASH_DB" && key !== "XDG_STATE_HOME") env[key] = value;
+  }
+  return env;
+}
+
+// 1b. The efficiency core weight. A refusal (a busy machine, say) only warns.
+{
+  const measured = Bun.spawnSync([BINARY, "cores", "--measure"], {
+    cwd: REPO_ROOT,
+    env: serviceEnv(),
+    stdin: "ignore",
+    stdout: "inherit",
+    stderr: "inherit",
+  });
+  if (measured.exitCode !== 0) {
+    process.stderr.write(
+      "install-service: warning: `taskslash cores --measure` did not store a weight; the daemon counts an efficiency core at 0.5 (rerun it on an idle machine, then restart the service)\n",
+    );
+  }
+}
 
 /** Steps 2 to 4 under systemd; returns how to read the service's log. */
 function systemd(): () => string {

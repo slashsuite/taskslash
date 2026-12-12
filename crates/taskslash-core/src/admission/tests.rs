@@ -443,3 +443,14 @@ fn efficiency_only_load_counts_at_the_weight_not_the_even_mix() {
         Resource::Cpu
     );
 }
+
+#[test]
+fn a_measured_efficiency_weight_counts_efficiency_only_load_at_that_weight() {
+    // 4P+4E with every efficiency core busy: 4 * 0.25 = 1.0 thread, not the default 2.0.
+    let (mut m, _) = apple(0.5);
+    m.cpu.performance_busy = Some(0.0);
+    m.cpu.efficiency_busy = Some(1.0);
+    m.cpu.efficiency_weight = Some(0.25);
+    let weighed = unmanaged(&m, &Use::default());
+    assert!((weighed.cpu - 1.0).abs() < 1e-9, "{weighed:?}");
+}
