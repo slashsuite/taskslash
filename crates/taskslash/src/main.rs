@@ -695,7 +695,10 @@ fn dispatch(command: Commands) -> Result<i32, Error> {
             let text = if measure {
                 let measured = taskslash_core::cores::measure()?;
                 if json {
-                    format!("{}\n", serde_json::to_string(&measured).unwrap_or_default())
+                    format!(
+                        "{}\n",
+                        serde_json::to_string(&measured).map_err(|e| Error::new(e.to_string()))?
+                    )
                 } else {
                     text::measure_text(&measured)
                 }

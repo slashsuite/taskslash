@@ -61,13 +61,12 @@ pub struct Machine {
 }
 
 /// The weight in use, and where it came from.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Weight {
     pub value: f64,
     /// When the stored weight was measured; `None` for the default.
     pub measured_at: Option<String>,
     /// Why the default is used, when it is.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub why_default: Option<String>,
 }
 
@@ -108,7 +107,7 @@ pub fn read(path: &Path) -> Result<Option<Stored>, String> {
 }
 
 /// Writes `stored` to `path` whole or not at all: a temp file beside it, then a rename.
-pub fn write(path: &Path, stored: &Stored) -> Result<(), Error> {
+pub(crate) fn write(path: &Path, stored: &Stored) -> Result<(), Error> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(dir)
         .map_err(|e| Error::new(format!("cannot create {}: {e}", dir.display())))?;
@@ -116,10 +115,13 @@ pub fn write(path: &Path, stored: &Stored) -> Result<(), Error> {
     let fail = |e: std::io::Error| Error::new(format!("cannot write {}: {e}", path.display()));
     let mut json = serde_json::to_string_pretty(stored).map_err(|e| Error::new(e.to_string()))?;
     json.push('\n');
-    let mut file = fs::File::create(&temp).map_err(fail)?;
-    file.write_all(json.as_bytes()).map_err(fail)?;
-    file.sync_all().map_err(fail)?;
-    fs::rename(&temp, path).map_err(|e| {
+    let written = fs::File::create(&temp)
+        .and_then(|mut file| {
+            file.write_all(json.as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(&temp, path));
+    written.map_err(|e| {
         let _ = fs::remove_file(&temp);
         fail(e)
     })
@@ -172,7 +174,7 @@ fn machine_of(kinds: &CoreKinds) -> Machine {
 /// The weight the daemon uses, read once at its start; `None` on a one-kind machine. Says on
 /// stderr which weight it is, and why when it is the default.
 #[must_use]
-pub fn for_daemon() -> Option<Weight> {
+pub(crate) fn for_daemon() -> Option<Weight> {
     let machine = this_machine()?;
     let weight = match path() {
         Ok(path) => resolve(&read(&path), &machine),
@@ -248,7 +250,7 @@ pub fn measure() -> Result<Measure, Error> {
 
 /// Batches per second of CPU time; 0 when no CPU time passed.
 #[must_use]
-pub fn rate(batches: u64, cpu_secs: f64) -> f64 {
+pub(crate) fn rate(batches: u64, cpu_secs: f64) -> f64 {
     if cpu_secs > 0.0 {
         batches as f64 / cpu_secs
     } else {
@@ -258,7 +260,7 @@ pub fn rate(batches: u64, cpu_secs: f64) -> f64 {
 
 /// The middle value (the mean of the two middle ones for an even count); 0 for none.
 #[must_use]
-pub fn median(values: &mut [f64]) -> f64 {
+pub(crate) fn median(values: &mut [f64]) -> f64 {
     values.sort_by(f64::total_cmp);
     match values.len() {
         0 => 0.0,
@@ -269,7 +271,7 @@ pub fn median(values: &mut [f64]) -> f64 {
 
 /// The efficiency rate over the performance rate, rounded to 2 places; 0 with no performance rate.
 #[must_use]
-pub fn weight_of(efficiency_rate: f64, performance_rate: f64) -> f64 {
+pub(crate) fn weight_of(efficiency_rate: f64, performance_rate: f64) -> f64 {
     if performance_rate > 0.0 {
         (efficiency_rate / performance_rate * 100.0).round() / 100.0
     } else {
@@ -423,7 +425,7 @@ fn run_on(kind: Kind, kinds: &CoreKinds) -> Result<f64, String> {
         Kind::Performance => libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE,
         Kind::Efficiency => libc::qos_class_t::QOS_CLASS_UTILITY,
     };
-    let mut outcome = Err(String::new());
+    let mut outcome: Option<Result<f64, String>> = None;
     let mut last = 0.0;
     for _ in 0..TRIES {
         let own = own.clone();
@@ -447,11 +449,11 @@ fn run_on(kind: Kind, kinds: &CoreKinds) -> Result<f64, String> {
         .join();
         match run {
             Err(_) => {
-                outcome = Err(format!("the {} run failed", kind.name()));
+                outcome = Some(Err(format!("the {} run failed", kind.name())));
                 break;
             }
             Ok((rate, share)) if share >= OWN_KIND => {
-                outcome = Ok(rate);
+                outcome = Some(Ok(rate));
                 break;
             }
             Ok((_, share)) => last = share,
@@ -461,39 +463,17 @@ fn run_on(kind: Kind, kinds: &CoreKinds) -> Result<f64, String> {
     for helper in helpers {
         let _ = helper.join();
     }
-    outcome.map_err(|e| {
-        if e.is_empty() {
-            format!(
-                "the {} run kept off its own cores ({:.0}% of its ticks on them, under {:.0}%)",
-                kind.name(),
-                last * 100.0,
-                OWN_KIND * 100.0
-            )
-        } else {
-            e
-        }
+    outcome.unwrap_or_else(|| {
+        Err(format!(
+            "the {} run kept off its own cores ({:.0}% of its ticks on them, under {:.0}%)",
+            kind.name(),
+            last * 100.0,
+            OWN_KIND * 100.0
+        ))
     })
 }
 
-#[cfg(target_os = "linux")]
-fn core_kinds() -> Option<CoreKinds> {
-    crate::sampler::core_kinds()
-}
-
-#[cfg(target_os = "macos")]
-fn core_kinds() -> Option<CoreKinds> {
-    crate::sampler::core_kinds()
-}
-
-#[cfg(target_os = "linux")]
-fn busy_over(over: Duration) -> f64 {
-    crate::sampler::busy_over(over)
-}
-
-#[cfg(target_os = "macos")]
-fn busy_over(over: Duration) -> f64 {
-    crate::sampler::busy_over(over)
-}
+use crate::sampler::{busy_over, core_kinds};
 
 /// Linux: the first `model name` in /proc/cpuinfo.
 #[cfg(target_os = "linux")]

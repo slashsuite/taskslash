@@ -207,7 +207,14 @@ fn hybrid_kinds(sysfs: &Path) -> Option<CoreKinds> {
 #[cfg(target_os = "linux")]
 pub(crate) fn linux_allowed() -> Vec<usize> {
     let allowed = procfs::allowed_cpus(&read("/proc/self/status"));
-    procfs::cpu_times(&read("/proc/stat"))
+    online_allowed(&procfs::cpu_times(&read("/proc/stat")), &allowed)
+}
+
+/// The online CPUs (those in `times`) that `allowed` names; every online CPU when it is empty.
+/// The allowed list can name CPUs that are possible but not online; only online ones count.
+#[cfg(target_os = "linux")]
+fn online_allowed(times: &[CpuTimes], allowed: &[usize]) -> Vec<usize> {
+    times
         .iter()
         .map(|t| t.cpu)
         .filter(|cpu| allowed.is_empty() || allowed.contains(cpu))
@@ -345,13 +352,7 @@ impl MachineSampler for ProcSampler {
         let now = Instant::now();
         let times = procfs::cpu_times(&read("/proc/stat"));
         let counters = procfs::diskstats(&read("/proc/diskstats"), &self.disks);
-        // The allowed list can name CPUs that are possible but not online; only online ones count.
-        // A process with no affinity line is allowed every online CPU.
-        let allowed: Vec<usize> = times
-            .iter()
-            .map(|t| t.cpu)
-            .filter(|cpu| self.allowed.is_empty() || self.allowed.contains(cpu))
-            .collect();
+        let allowed = online_allowed(&times, &self.allowed);
         let (busy, disks) = match &self.previous {
             Some((then, old_times, old_counters)) => {
                 let secs = now.duration_since(*then).as_secs_f64();

@@ -302,11 +302,7 @@ fn kinds_of(clusters: &[(usize, u8)], performance: usize, efficiency: usize) -> 
 
 /// The busy share of the CPUs `cpus` keeps between two readings of (busy, total) ticks, each
 /// indexed by logical CPU.
-pub(crate) fn busy_share(
-    before: &[(u64, u64)],
-    after: &[(u64, u64)],
-    cpus: &dyn Fn(usize) -> bool,
-) -> f64 {
+fn busy_share(before: &[(u64, u64)], after: &[(u64, u64)], cpus: &dyn Fn(usize) -> bool) -> f64 {
     let pairs = before
         .iter()
         .zip(after)

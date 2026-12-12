@@ -1,6 +1,6 @@
 # TaskSlash facts
 
-Checked against taskslash-a-per-machine-efficiency-core at f6ea8fb on 2026-12-12.
+Checked against main at 881c564 with the efficiency core weight change on 2026-12-12.
 
 ## What it is
 TaskSlash stops builds and tests that start at the same time from overloading one computer: each one waits in a queue until your computer has capacity for it. It is early (alpha), version 0.1.0; `taskslash --version` also names the commit it was built from.
