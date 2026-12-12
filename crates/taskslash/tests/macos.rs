@@ -84,9 +84,10 @@ fn status_finds_the_daemon_with_no_env_and_shows_the_machine() {
     let _ = fs::remove_file(&db);
 }
 
-/// About 3 s busy in the shell, then 32 MiB written by one long-lived writer over more than 1 s,
-/// each MiB synced to disk, and the writer alive for a while after, so a sample sees its total.
-const BUSY_AND_WRITE: &str = r#"end=$(($(date +%s) + 3)); while [ "$(date +%s)" -lt "$end" ]; do :; done
+/// A child that burns 1.5 s of CPU, as it counts it, then 32 MiB written by one long-lived writer
+/// over more than 1 s, each MiB synced to disk, and the writer alive for a while after, so a
+/// sample sees its total.
+const BUSY_AND_WRITE: &str = r#"perl -e '1 while (times)[0] < 1.5'
 exec perl -MIO::Handle -e 'open(my $f, ">", $ENV{OUT}) or exit 9; my $mib = "\0" x 1048576; for (1 .. 32) { print $f $mib; $f->flush; $f->sync; select(undef, undef, undef, 0.05) } select(undef, undef, undef, 0.6)'"#;
 
 /// A `taskslash` with its own socket, database and a quiet fake machine, in `dir`.
