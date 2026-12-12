@@ -189,6 +189,51 @@ fn a_run_is_measured_by_its_process_group() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// One child that burns about 100 ms of CPU and appends the CPU it used, as it counts it, to `$OUT`.
+const BURN: &str =
+    r#"perl -e '1 while (times)[0] < 0.1; my @t = times; print $t[0] + $t[1], "\n"' >> "$OUT" &"#;
+
+#[test]
+fn a_runs_cpu_counts_the_short_children_its_leader_reaped() {
+    let dir = std::env::temp_dir().join(format!("tkmac-cpu-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    common::write_machine(&dir.join("machine.json"), 0.0);
+    let _daemon = Daemon(
+        scratch(&dir, &["daemon"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the daemon starts"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while json(&mut scratch(&dir, &["status", "--json"])).is_none() {
+        assert!(Instant::now() < deadline, "no daemon in 10 s");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let out = dir.join("burn.out");
+    let script = format!("{} wait", [BURN; 20].join(" "));
+    let ran = scratch(
+        &dir,
+        &["run", "--name", "mac-cpu", "--", "sh", "-c", &script],
+    )
+    .env("OUT", &out)
+    .stdout(Stdio::null())
+    .status()
+    .unwrap();
+    assert!(ran.success());
+    let printed = fs::read_to_string(&out).unwrap();
+    let children: f64 = printed.lines().map(|l| l.parse::<f64>().unwrap()).sum();
+    assert_eq!(printed.lines().count(), 20, "{printed}");
+    let history = json(&mut scratch(&dir, &["history", "mac-cpu", "--json"])).expect("history");
+    let row = &history["runs"][0];
+    #[expect(clippy::cast_precision_loss, reason = "CPU microseconds fit an f64")]
+    let recorded = row["cpu_usec"].as_u64().unwrap_or(0) as f64 / 1e6;
+    let ratio = recorded / children;
+    eprintln!("children printed {children:.3} s, recorded {recorded:.3} s, ratio {ratio:.3}");
+    assert!(ratio >= 0.9, "ratio {ratio:.3}: {row}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// Writes 1 MiB at a time, each synced to disk, rewinding every 64 MiB, until it is killed.
 const WRITER: &str = r#"open(my $f, "+>", $ENV{OUT}) or exit 9; my $mib = "x" x 1048576; while (1) { for (1 .. 64) { print $f $mib; $f->flush; $f->sync } seek($f, 0, 0) }"#;
 
