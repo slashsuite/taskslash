@@ -11,6 +11,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+serde_json = "1.0.157"
 clap = { version = "4.6.7", features = ["derive"] }
 libc = "0.2.191"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
@@ -18,4 +19,3 @@ taskslash-core = { path = "../taskslash-core" }
 
 [dev-dependencies]
 rusqlite = { version = "0.43.0", features = ["bundled"] }
-serde_json = "1.0.157"

@@ -26,6 +26,7 @@ use super::{
     CoreKinds, Cpu, Disk, Io, KindShares, MIB, MOUNTS_EVERY, MachineSampler, MachineSnapshot,
     Memory, Mount, capacity, load_pressure, one_per_device, round, statvfs,
 };
+use crate::cores::Weight;
 use crate::procfs::{self, Pressure};
 use std::ffi::CStr;
 use std::path::PathBuf;
@@ -35,6 +36,7 @@ use std::time::{Instant, SystemTime};
 #[derive(Debug)]
 pub struct MacSampler {
     threads: usize,
+    weight: Weight,
     /// Which logical CPUs are performance and which efficiency cores, on a chip with both.
     kinds: Option<CoreKinds>,
     total_mib: u64,
@@ -49,23 +51,10 @@ pub struct MacSampler {
 
 impl MacSampler {
     /// Reads the CPU counts, which core kinds there are, the memory size, and which mounts to
-    /// watch (`$HOME`, `$TMPDIR` and `/tmp`, one per file system).
+    /// watch (`$HOME`, `$TMPDIR` and `/tmp`, one per file system). `weight` is what one
+    /// efficiency core counts for, on a chip with both kinds.
     #[must_use]
-    pub fn new() -> Self {
-        let count = |name: &CStr| sysctl::<i32>(name).and_then(|n| usize::try_from(n).ok());
-        // `hw.perflevel0` is the fastest kind; a chip with one kind has `hw.nperflevels` 1. Which
-        // CPU is which kind comes from the device tree, checked against these counts.
-        let kinds = if count(c"hw.nperflevels").is_some_and(|n| n >= 2) {
-            match (
-                count(c"hw.perflevel0.logicalcpu"),
-                count(c"hw.perflevel1.logicalcpu"),
-            ) {
-                (Some(p), Some(e)) => kinds_of(&iokit::cpu_clusters(), p, e),
-                _ => None,
-            }
-        } else {
-            None
-        };
+    pub fn new(weight: Weight) -> Self {
         let wanted = ["HOME", "TMPDIR"]
             .iter()
             .filter_map(|name| std::env::var_os(name).filter(|v| !v.is_empty()))
@@ -73,7 +62,8 @@ impl MacSampler {
             .chain([PathBuf::from("/tmp")]);
         Self {
             threads: count(c"hw.logicalcpu").unwrap_or(1),
-            kinds,
+            weight,
+            kinds: core_kinds(),
             total_mib: sysctl::<u64>(c"hw.memsize").unwrap_or(0) >> 20,
             mount_paths: one_per_device(wanted),
             previous: None,
@@ -86,7 +76,78 @@ impl MacSampler {
 
 impl Default for MacSampler {
     fn default() -> Self {
-        Self::new()
+        Self::new(Weight::default())
+    }
+}
+
+/// A `sysctl` count as a `usize`.
+fn count(name: &CStr) -> Option<usize> {
+    sysctl::<i32>(name).and_then(|n| usize::try_from(n).ok())
+}
+
+/// Which logical CPUs are performance and which efficiency cores; `None` on a chip with one kind.
+/// `hw.perflevel0` is the fastest kind; a chip with one kind has `hw.nperflevels` 1. Which CPU is
+/// which kind comes from the device tree, checked against these counts. A process may run on every
+/// CPU on macOS, so these are also the allowed CPUs of each kind.
+pub(crate) fn core_kinds() -> Option<CoreKinds> {
+    if !count(c"hw.nperflevels").is_some_and(|n| n >= 2) {
+        return None;
+    }
+    let (p, e) = (
+        count(c"hw.perflevel0.logicalcpu")?,
+        count(c"hw.perflevel1.logicalcpu")?,
+    );
+    kinds_of(&iokit::cpu_clusters(), p, e)
+}
+
+/// The chip's name, `machdep.cpu.brand_string` (`Apple M5`).
+pub(crate) fn chip() -> Option<String> {
+    let name = c"machdep.cpu.brand_string";
+    let mut len = 0usize;
+    // SAFETY: a null buffer asks only for the length, written to `len`.
+    let sized = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if sized != 0 || len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    // SAFETY: `buf` has room for the `len` bytes the kernel just said it needs.
+    let read = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if read != 0 {
+        return None;
+    }
+    buf.truncate(len);
+    let text = CStr::from_bytes_until_nul(&buf)
+        .ok()?
+        .to_str()
+        .ok()?
+        .trim()
+        .to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+/// The busy share of every CPU over `over`.
+pub(crate) fn busy_over(over: std::time::Duration) -> f64 {
+    let before = cpu_ticks();
+    std::thread::sleep(over);
+    match (before, cpu_ticks()) {
+        (Some(before), Some(after)) => busy_share(&before, &after, &|_| true),
+        _ => 0.0,
     }
 }
 
@@ -127,6 +188,7 @@ impl MachineSampler for MacSampler {
             self.threads,
             kinds.performance_cores,
             kinds.efficiency_cores,
+            self.weight.value,
         );
         MachineSnapshot {
             sampled_at: procfs::rfc3339(SystemTime::now()),
@@ -144,6 +206,10 @@ impl MachineSampler for MacSampler {
                 efficiency_cores: kinds.efficiency_cores,
                 performance_busy: kinds.performance_busy,
                 efficiency_busy: kinds.efficiency_busy,
+                efficiency_weight: kinds.efficiency_cores.map(|_| self.weight.value),
+                efficiency_weight_measured: kinds
+                    .efficiency_cores
+                    .and(self.weight.measured_at.clone()),
             },
             memory: Memory {
                 total_mib: self.total_mib,
@@ -236,7 +302,11 @@ fn kinds_of(clusters: &[(usize, u8)], performance: usize, efficiency: usize) -> 
 
 /// The busy share of the CPUs `cpus` keeps between two readings of (busy, total) ticks, each
 /// indexed by logical CPU.
-fn busy_share(before: &[(u64, u64)], after: &[(u64, u64)], cpus: &dyn Fn(usize) -> bool) -> f64 {
+pub(crate) fn busy_share(
+    before: &[(u64, u64)],
+    after: &[(u64, u64)],
+    cpus: &dyn Fn(usize) -> bool,
+) -> f64 {
     let pairs = before
         .iter()
         .zip(after)
@@ -256,7 +326,7 @@ fn busy_share(before: &[(u64, u64)], after: &[(u64, u64)], cpus: &dyn Fn(usize) 
 }
 
 /// Each CPU's (busy, total) ticks since boot, from `host_processor_info`.
-fn cpu_ticks() -> Option<Vec<(u64, u64)>> {
+pub(crate) fn cpu_ticks() -> Option<Vec<(u64, u64)>> {
     let mut cpus: libc::natural_t = 0;
     let mut info: libc::processor_info_array_t = std::ptr::null_mut();
     let mut words: libc::mach_msg_type_number_t = 0;
@@ -789,7 +859,7 @@ mod tests {
 
     #[test]
     fn a_sample_of_this_mac_has_threads_memory_and_capacity() {
-        let mut sampler = MacSampler::new();
+        let mut sampler = MacSampler::default();
         sampler.sample();
         std::thread::sleep(std::time::Duration::from_millis(200));
         let s = sampler.sample();

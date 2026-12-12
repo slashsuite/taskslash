@@ -18,6 +18,8 @@ pub(crate) fn machine() -> MachineSnapshot {
             efficiency_cores: None,
             performance_busy: None,
             efficiency_busy: None,
+            efficiency_weight: None,
+            efficiency_weight_measured: None,
         },
         memory: Memory {
             total_mib: 65536,
@@ -398,7 +400,7 @@ fn apple(busy: f64) -> (MachineSnapshot, Use) {
     m.cpu.threads_online = 8;
     m.cpu.performance_cores = Some(4);
     m.cpu.efficiency_cores = Some(4);
-    m.cpu.capacity = crate::sampler::capacity(8, Some(4), Some(4));
+    m.cpu.capacity = crate::sampler::capacity(8, Some(4), Some(4), 0.5);
     m.cpu.busy = busy;
     let outside = unmanaged(&m, &Use::default());
     (m, outside)
