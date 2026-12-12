@@ -121,7 +121,9 @@ pub fn serve(path: &Path, db: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// The real sampler, or the fake one `TASKSLASH_FAKE_MACHINE` names (for tests).
+/// The real sampler, or the fake one `TASKSLASH_FAKE_MACHINE` names (for tests). The real one
+/// weighs an efficiency core at the weight in `cores.json`, read here once; the fake one takes it
+/// from its fixture only.
 fn sampler() -> Result<Box<dyn MachineSampler>, Error> {
     match std::env::var_os("TASKSLASH_FAKE_MACHINE").filter(|v| !v.is_empty()) {
         Some(file) => {
@@ -130,9 +132,13 @@ fn sampler() -> Result<Box<dyn MachineSampler>, Error> {
             Ok(Box::new(FileSampler::new(file).map_err(Error::new)?))
         }
         #[cfg(target_os = "linux")]
-        None => Ok(Box::new(crate::sampler::ProcSampler::new())),
+        None => Ok(Box::new(crate::sampler::ProcSampler::new(
+            crate::cores::for_daemon().unwrap_or_default(),
+        ))),
         #[cfg(target_os = "macos")]
-        None => Ok(Box::new(crate::sampler::MacSampler::new())),
+        None => Ok(Box::new(crate::sampler::MacSampler::new(
+            crate::cores::for_daemon().unwrap_or_default(),
+        ))),
     }
 }
 

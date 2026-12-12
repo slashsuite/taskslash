@@ -19,8 +19,9 @@ calls, and runs every job as a plain child. A `taskslash run` job is measured by
 reaped descendants included, so a process the leader never reaps (a double fork, a background job
 left running) may be missed. It gates on the CPU budget and on memory (the memory budget, the kernel's memory pressure
 level, which counts as `some avg10` 0, 10 or 50, and free memory) and on CPU pressure, a stand-in
-from load (see `*.pressure` below); it has no I/O pressure gate, but the disk-write budget counts the disks' writes from IOKit. An efficiency core counts for half a thread, so the CPU budget is
-85% of the performance cores plus 0.5 times the efficiency cores. A filter can outlive a client
+from load (see `*.pressure` below); it has no I/O pressure gate, but the disk-write budget counts the disks' writes from IOKit. An efficiency core counts for its measured weight (see
+[The efficiency core weight](#the-efficiency-core-weight)), 0.5 by default, so the CPU budget is
+85% of the performance cores plus that weight times the efficiency cores. A filter can outlive a client
 that was killed with SIGKILL. With no `XDG_RUNTIME_DIR`, the socket is
 `<user temp dir>/taskslash/daemon.sock` (the dir `getconf DARWIN_USER_TEMP_DIR` prints) and the
 database is `~/.local/state/taskslash/taskslash.db`.
@@ -305,13 +306,13 @@ Three resources count: CPU (threads), memory (MiB) and disk writes (MiB/s).
   unmeasured job at its estimate, so it is not counted twice), floored at 0, the mean of the last
   30 one second samples. Machine CPU is `cpu.busy` times `cpu.capacity`; on a machine with both
   core kinds it counts each kind at its own busy share, `performance_busy` times the performance
-  cores plus 0.5 times `efficiency_busy` times the efficiency cores, so work on the efficiency
+  cores plus the efficiency weight times `efficiency_busy` times the efficiency cores, so work on the efficiency
   cores alone counts at their weight. Memory is `total_mib - available_mib`, writes the
   sum over the disks.
 - **Capacity:** `cpu.capacity` is `cpu.threads` (the CPUs the daemon may use). Where the machine
   has performance and efficiency cores (Apple silicon, or an Intel hybrid CPU on Linux, whose
   `/sys/devices/cpu_core/cpus` and `/sys/devices/cpu_atom/cpus` list each kind), it is the
-  performance cores plus 0.5 times the efficiency cores, counted in logical CPUs (`EFFICIENCY_WEIGHT`), so an efficiency core counts for half a thread.
+  performance cores plus the efficiency weight times the efficiency cores, counted in logical CPUs. The weight is the one `taskslash cores --measure` stored for this machine, else 0.5 (`DEFAULT_EFFICIENCY_WEIGHT`); see [The efficiency core weight](#the-efficiency-core-weight).
 - **A job fits** when, for every resource, committed plus its estimate is within the budget.
 - **Pressure gates:** while any holds nothing starts (but see the wait cap below): CPU `some avg10` over 40, memory `some avg10` over 5,
   I/O `full avg10` over 5 or `some avg10` over 25, `available_mib` under 10% of `total_mib`, a
@@ -330,6 +331,35 @@ Three resources count: CPU (threads), memory (MiB) and disk writes (MiB/s).
   cap: cpu pressure 52% over the 40% gate: <command>`.
 
 `--cpu <threads>` and `--mem <MiB>` on `run` replace the learned estimate for that run.
+
+### The efficiency core weight
+
+On a machine with performance and efficiency cores, the CPU budget counts an efficiency core at a
+weight: how much work it does next to a performance core. `taskslash cores` shows the core counts
+and the weight the daemon would use, with where it came from; `--json` prints the same as one line.
+
+```bash
+taskslash cores            # the counts and the weight, measured or the default
+taskslash cores --measure  # measure the weight and store it
+```
+
+`--measure` runs a fixed integer loop on one thread for 1 s of thread CPU time on each kind of core,
+3 rounds, and takes the median rate of each kind. The weight is the efficiency rate over the
+performance rate, rounded to 2 places. On Linux the thread is pinned to the first allowed CPU of
+each kind; on macOS it runs at a QoS class that puts it on that kind, and a run counts only when at
+least 80% of its CPU ticks were on its own kind (a round gives up after 3 tries). It prints both
+rates and stores the weight in `cores.json` beside the database, with the chip, the core counts and
+the time. The daemon reads that file once when it starts, so restart it to use a new weight.
+
+It refuses, exits 1 and stores nothing when the machine was over 15% busy in the second before,
+when a round fails the kind check 3 times, or when the weight is outside 0.1 to 1.0. On a machine
+with one kind of core it prints `one kind of core: no weight needed` and exits 0.
+`scripts/install-service.ts` runs it after the binary is installed; a refusal there is a warning.
+
+The daemon uses the stored weight only when the chip and both core counts match this machine;
+else it uses 0.5 and its log says why. The limits: the loop is one thread, so it does not count
+what two threads sharing a core (SMT) lose, and it runs at single core clocks, which can be higher
+than the clocks with every core busy.
 
 ### Order
 
@@ -433,6 +463,7 @@ the first one); `as normal` is a class waiting has raised.
 | `cpu.threads` | the CPUs the daemon may run on (its `Cpus_allowed_list`): the budget jobs can use, which can be fewer than are online |
 | `cpu.threads_online` | every CPU the kernel has online |
 | `cpu.performance_cores`, `cpu.efficiency_cores` | the logical CPUs of each kind among `threads`, only on a machine with both kinds: on Linux the allowed CPUs in `/sys/devices/cpu_core/cpus` and `cpu_atom/cpus`, on macOS each CPU's `cluster-type` in the IORegistry, used when the counts match `hw.perflevel0` and `hw.perflevel1` `logicalcpu` |
+| `cpu.efficiency_weight` | what an efficiency core counts for in `cpu.capacity`, only on a machine with both kinds; `status` shows `efficiency core = 0.42`, or `0.50 (default)` when no measured weight matched |
 | `cpu.performance_busy`, `cpu.efficiency_busy` | the busy share (0 to 1) of each kind's CPUs over the last second, only where the kinds are known |
 | `cpu.busy` | the busy share (0 to 1) of the `threads` CPUs over the last second, from `/proc/stat`; iowait counts as idle |
 | `*.pressure` | `/proc/pressure/{cpu,memory,io}`: the share of time, in percent, that some (`some`) or all (`full`) runnable work waited, averaged over 10 and 60 seconds. A missing `full` line is 0. macOS has no stall figures: there CPU `some_avg10` and `some_avg60` are a stand-in from the 1 and 5 minute loads, `100 * (load - capacity) / load` (0 at or under `cpu.capacity`), the share of runnable work with no CPU; it lags a burst and counts runnable threads. CPU `full` and IO are 0, and memory is the kernel's level (0, 10 or 50) |

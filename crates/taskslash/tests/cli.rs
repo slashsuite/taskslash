@@ -44,7 +44,7 @@ fn the_help_lists_commands_by_use_then_examples_and_every_setting() {
         commands,
         [
             "top", "status", "history", "logs", "why", "run", "moon", "cancel", "events", "web",
-            "plugins", "daemon", "help"
+            "plugins", "cores", "daemon", "help"
         ]
     );
     let examples = help.split("Examples:\n").nth(1).expect("examples");

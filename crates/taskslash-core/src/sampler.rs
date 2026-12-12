@@ -1,6 +1,7 @@
 //! The machine sampler: what the whole machine is doing, read once a second by the daemon and
 //! answered to `taskslash status`. Behind a trait so admission can be tested against a fake.
 
+use crate::cores::Weight;
 use crate::procfs::{self, CpuTimes, DiskCounters, Pressure};
 use serde::{Deserialize, Serialize};
 use std::ffi::CString;
@@ -20,6 +21,8 @@ pub use file::FileSampler;
 mod mac;
 #[cfg(target_os = "macos")]
 pub use mac::MacSampler;
+#[cfg(target_os = "macos")]
+pub(crate) use mac::{busy_over, chip as mac_chip, core_kinds, cpu_ticks};
 
 /// Something that can say what the machine is doing now.
 pub trait MachineSampler: Send {
@@ -38,9 +41,9 @@ pub struct MachineSnapshot {
     pub load: [f64; 3],
 }
 
-/// What one efficiency core counts for against one performance core when the budget is weighed.
-/// A first cut: Apple's efficiency cores run at about half the speed of its performance cores.
-pub const EFFICIENCY_WEIGHT: f64 = 0.5;
+/// What one efficiency core counts for against one performance core when the budget is weighed,
+/// until `taskslash cores --measure` has stored this machine's own weight (see [`crate::cores`]).
+pub const DEFAULT_EFFICIENCY_WEIGHT: f64 = 0.5;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(from = "CpuFields")]
@@ -65,6 +68,21 @@ pub struct Cpu {
     pub performance_busy: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub efficiency_busy: Option<f64>,
+    /// What one efficiency core counts for, on a machine that has both kinds: the measured weight,
+    /// or [`DEFAULT_EFFICIENCY_WEIGHT`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub efficiency_weight: Option<f64>,
+    /// When the weight was measured (RFC 3339); `None` when it is the default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub efficiency_weight_measured: Option<String>,
+}
+
+impl Cpu {
+    /// The weight of one efficiency core: the one this snapshot carries, else the default.
+    #[must_use]
+    pub fn weight(&self) -> f64 {
+        self.efficiency_weight.unwrap_or(DEFAULT_EFFICIENCY_WEIGHT)
+    }
 }
 
 /// How a snapshot is read: one written before `capacity` existed reads as `threads`.
@@ -79,6 +97,8 @@ struct CpuFields {
     efficiency_cores: Option<usize>,
     performance_busy: Option<f64>,
     efficiency_busy: Option<f64>,
+    efficiency_weight: Option<f64>,
+    efficiency_weight_measured: Option<String>,
 }
 
 impl From<CpuFields> for Cpu {
@@ -88,23 +108,35 @@ impl From<CpuFields> for Cpu {
             threads_online: f.threads_online,
             busy: f.busy,
             pressure: f.pressure,
-            capacity: f
-                .capacity
-                .unwrap_or_else(|| capacity(f.threads, f.performance_cores, f.efficiency_cores)),
+            capacity: f.capacity.unwrap_or_else(|| {
+                capacity(
+                    f.threads,
+                    f.performance_cores,
+                    f.efficiency_cores,
+                    f.efficiency_weight.unwrap_or(DEFAULT_EFFICIENCY_WEIGHT),
+                )
+            }),
             performance_cores: f.performance_cores,
             efficiency_cores: f.efficiency_cores,
             performance_busy: f.performance_busy,
             efficiency_busy: f.efficiency_busy,
+            efficiency_weight: f.efficiency_weight,
+            efficiency_weight_measured: f.efficiency_weight_measured,
         }
     }
 }
 
-/// The capacity of `threads` CPUs: performance cores plus [`EFFICIENCY_WEIGHT`] of each
-/// efficiency core when both counts are known, else `threads`.
+/// The capacity of `threads` CPUs: performance cores plus `weight` of each efficiency core when
+/// both counts are known, else `threads`.
 #[must_use]
-pub fn capacity(threads: usize, performance: Option<usize>, efficiency: Option<usize>) -> f64 {
+pub fn capacity(
+    threads: usize,
+    performance: Option<usize>,
+    efficiency: Option<usize>,
+    weight: f64,
+) -> f64 {
     match (performance, efficiency) {
-        (Some(p), Some(e)) => p as f64 + EFFICIENCY_WEIGHT * e as f64,
+        (Some(p), Some(e)) => p as f64 + weight * e as f64,
         _ => threads as f64,
     }
 }
@@ -170,6 +202,40 @@ fn hybrid_kinds(sysfs: &Path) -> Option<CoreKinds> {
     })
 }
 
+/// The online CPUs this process may run on: its `Cpus_allowed_list`, or every online CPU when it
+/// has none.
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_allowed() -> Vec<usize> {
+    let allowed = procfs::allowed_cpus(&read("/proc/self/status"));
+    online_allowed(&procfs::cpu_times(&read("/proc/stat")), &allowed)
+}
+
+/// The online CPUs (those in `times`) that `allowed` names; every online CPU when it is empty.
+/// The allowed list can name CPUs that are possible but not online; only online ones count.
+fn online_allowed(times: &[CpuTimes], allowed: &[usize]) -> Vec<usize> {
+    times
+        .iter()
+        .map(|t| t.cpu)
+        .filter(|cpu| allowed.is_empty() || allowed.contains(cpu))
+        .collect()
+}
+
+/// This machine's core kinds among the CPUs this process may run on; `None` on a one-kind
+/// machine. The same definition the sampler counts by.
+#[cfg(target_os = "linux")]
+pub(crate) fn core_kinds() -> Option<CoreKinds> {
+    hybrid_kinds(Path::new("/sys"))?.among(&linux_allowed())
+}
+
+/// The busy share of the CPUs this process may run on over `over`.
+#[cfg(target_os = "linux")]
+pub(crate) fn busy_over(over: Duration) -> f64 {
+    let before = procfs::cpu_times(&read("/proc/stat"));
+    std::thread::sleep(over);
+    let after = procfs::cpu_times(&read("/proc/stat"));
+    procfs::busy_share(&before, &after, &linux_allowed())
+}
+
 /// Each kind's count and busy share on Linux: `kinds` among the `allowed` CPUs, busy between two
 /// `/proc/stat` readings (0 with no earlier reading).
 fn linux_kind_shares(
@@ -233,6 +299,7 @@ pub struct Mount {
 #[derive(Debug)]
 pub struct ProcSampler {
     allowed: Vec<usize>,
+    weight: Weight,
     kinds: Option<CoreKinds>,
     disks: Vec<String>,
     mount_paths: Vec<PathBuf>,
@@ -243,8 +310,9 @@ pub struct ProcSampler {
 
 impl ProcSampler {
     /// Reads which CPUs this process may use, which disks are physical, and which mounts to watch
-    /// (`$HOME`, `$TMPDIR` and `/tmp`, one per file system).
-    pub fn new() -> Self {
+    /// (`$HOME`, `$TMPDIR` and `/tmp`, one per file system). `weight` is what one efficiency
+    /// core counts for, on a machine with both kinds.
+    pub fn new(weight: Weight) -> Self {
         let allowed = procfs::allowed_cpus(&read("/proc/self/status"));
         let mut disks: Vec<String> = fs::read_dir("/sys/block")
             .map(|dir| {
@@ -261,6 +329,7 @@ impl ProcSampler {
             .chain([PathBuf::from("/tmp")]);
         Self {
             allowed,
+            weight,
             kinds: hybrid_kinds(Path::new("/sys")),
             disks,
             mount_paths: one_per_device(wanted),
@@ -273,7 +342,7 @@ impl ProcSampler {
 
 impl Default for ProcSampler {
     fn default() -> Self {
-        Self::new()
+        Self::new(Weight::default())
     }
 }
 
@@ -282,13 +351,7 @@ impl MachineSampler for ProcSampler {
         let now = Instant::now();
         let times = procfs::cpu_times(&read("/proc/stat"));
         let counters = procfs::diskstats(&read("/proc/diskstats"), &self.disks);
-        // The allowed list can name CPUs that are possible but not online; only online ones count.
-        // A process with no affinity line is allowed every online CPU.
-        let allowed: Vec<usize> = times
-            .iter()
-            .map(|t| t.cpu)
-            .filter(|cpu| self.allowed.is_empty() || self.allowed.contains(cpu))
-            .collect();
+        let allowed = online_allowed(&times, &self.allowed);
         let (busy, disks) = match &self.previous {
             Some((then, old_times, old_counters)) => {
                 let secs = now.duration_since(*then).as_secs_f64();
@@ -323,11 +386,16 @@ impl MachineSampler for ProcSampler {
                     allowed.len(),
                     kinds.performance_cores,
                     kinds.efficiency_cores,
+                    self.weight.value,
                 ),
                 performance_cores: kinds.performance_cores,
                 efficiency_cores: kinds.efficiency_cores,
                 performance_busy: kinds.performance_busy,
                 efficiency_busy: kinds.efficiency_busy,
+                efficiency_weight: kinds.efficiency_cores.map(|_| self.weight.value),
+                efficiency_weight_measured: kinds
+                    .efficiency_cores
+                    .and(self.weight.measured_at.clone()),
             },
             memory: Memory {
                 total_mib: memory.total_mib,
@@ -436,8 +504,9 @@ mod tests {
 
     #[test]
     fn capacity_weighs_efficiency_cores_and_old_snapshots_read_as_threads() {
-        assert_eq!(capacity(8, Some(4), Some(4)), 6.0);
-        assert_eq!(capacity(8, None, None), 8.0);
+        assert_eq!(capacity(8, Some(4), Some(4), 0.5), 6.0);
+        assert_eq!(capacity(8, Some(4), Some(4), 0.75), 7.0);
+        assert_eq!(capacity(8, None, None, 0.75), 8.0);
         let old = r#"{"threads":10,"threads_online":12,"busy":0.5,
             "pressure":{"some_avg10":0.0,"some_avg60":0.0,"full_avg10":0.0,"full_avg60":0.0}}"#;
         let cpu: Cpu = serde_json::from_str(old).unwrap();
@@ -448,6 +517,14 @@ mod tests {
         assert!(json.contains(r#""capacity":10.0"#), "{json}");
         assert!(!json.contains("performance_cores"), "{json}");
         assert!(!json.contains("performance_busy"), "{json}");
+        assert!(!json.contains("efficiency_weight"), "{json}");
+        assert_eq!(cpu.weight(), DEFAULT_EFFICIENCY_WEIGHT);
+        // A two-kind snapshot with no capacity is weighed at its own weight.
+        let two = r#"{"threads":10,"threads_online":10,"busy":0.5,
+            "pressure":{"some_avg10":0.0,"some_avg60":0.0,"full_avg10":0.0,"full_avg60":0.0},
+            "performance_cores":4,"efficiency_cores":6,"efficiency_weight":0.4}"#;
+        let cpu: Cpu = serde_json::from_str(two).unwrap();
+        assert!((cpu.capacity - 6.4).abs() < 1e-9, "{cpu:?}");
     }
 
     /// Fake `/proc/stat` ticks: each CPU's (busy, total) jiffies.
@@ -494,7 +571,7 @@ mod tests {
             }
         );
         assert_eq!(
-            capacity(16, shares.performance_cores, shares.efficiency_cores),
+            capacity(16, shares.performance_cores, shares.efficiency_cores, 0.5),
             12.0
         );
         // No earlier reading: the counts, and no busy time yet.
@@ -542,7 +619,7 @@ mod tests {
 
     #[test]
     fn the_first_sample_has_no_rates() {
-        let mut sampler = ProcSampler::new();
+        let mut sampler = ProcSampler::default();
         let first = sampler.sample();
         assert_eq!(first.cpu.busy, 0.0);
         assert!(

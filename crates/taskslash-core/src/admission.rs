@@ -3,7 +3,7 @@
 //! The order jobs are asked in, and the starvation guard, are `order`'s.
 
 use crate::Error;
-use crate::sampler::{Cpu, EFFICIENCY_WEIGHT, MachineSnapshot};
+use crate::sampler::{Cpu, MachineSnapshot};
 use serde::{Deserialize, Serialize};
 
 /// An amount of each resource: CPU in threads, memory in MiB, disk writes in MiB/s.
@@ -298,7 +298,7 @@ pub fn unmanaged(machine: &MachineSnapshot, managed: &Use) -> Use {
 }
 
 /// The CPU the machine shows in use, in performance threads: each kind at its own busy share,
-/// an efficiency core weighed at [`EFFICIENCY_WEIGHT`], where both kinds are known; else the busy
+/// an efficiency core weighed at the snapshot's weight ([`Cpu::weight`]), where both kinds are known; else the busy
 /// share of the capacity.
 fn machine_cpu(cpu: &Cpu) -> f64 {
     match (
@@ -308,7 +308,7 @@ fn machine_cpu(cpu: &Cpu) -> f64 {
         cpu.efficiency_busy,
     ) {
         (Some(p), Some(e), Some(p_busy), Some(e_busy)) => {
-            p_busy * p as f64 + EFFICIENCY_WEIGHT * e_busy * e as f64
+            p_busy * p as f64 + cpu.weight() * e_busy * e as f64
         }
         _ => cpu.busy * cpu.capacity,
     }

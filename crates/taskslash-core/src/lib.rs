@@ -20,6 +20,7 @@ pub mod admission;
 mod answers;
 mod capture;
 mod client;
+pub mod cores;
 mod daemon;
 pub mod estimate;
 mod filter;

@@ -37,6 +37,7 @@ pub fn keys_text(keys: &[KeySummary]) -> String {
 use std::time::{SystemTime, UNIX_EPOCH};
 use taskslash_core::Cancelled;
 use taskslash_core::admission::ordinal;
+use taskslash_core::cores::{Machine, Measure, Weight};
 use taskslash_core::estimate::{Estimate, Source};
 use taskslash_core::procfs::{epoch_secs, local_time};
 use taskslash_core::protocol::{
@@ -137,6 +138,66 @@ fn daemon_line(daemon: Option<&DaemonInfo>, now: SystemTime) -> String {
     line
 }
 
+/// What `cores` prints: each kind's count and the weight with where it came from; a one-kind
+/// machine needs none. `daemon` is the weight a running daemon uses, when one answers.
+pub fn cores_text(
+    machine: Option<&Machine>,
+    weight: Option<&Weight>,
+    daemon: Option<f64>,
+) -> String {
+    let (Some(m), Some(w)) = (machine, weight) else {
+        return "one kind of core: no weight needed\n".to_owned();
+    };
+    let source = match (&w.measured_at, &w.why_default) {
+        (Some(at), _) => format!("measured {at}"),
+        (None, Some(why)) => format!("default: {why}"),
+        (None, None) => "default".to_owned(),
+    };
+    let mut out = format!(
+        "{} performance cores, {} efficiency cores ({})\nefficiency core = {:.2}, {source}\n",
+        m.performance_cores, m.efficiency_cores, m.chip, w.value
+    );
+    if let Some(d) = daemon.filter(|d| (d - w.value).abs() > 1e-9) {
+        out.push_str(&format!(
+            "the daemon uses {d:.2}; restart it to use the new weight\n"
+        ));
+    }
+    out
+}
+
+/// `cores --json`: `{"machine":null}` on a one-kind machine.
+pub fn cores_json(
+    machine: Option<&Machine>,
+    weight: Option<&Weight>,
+    daemon: Option<f64>,
+) -> String {
+    let value = serde_json::json!({
+        "machine": machine,
+        "efficiency_weight": weight.map(|w| w.value),
+        "measured_at": weight.and_then(|w| w.measured_at.as_deref()),
+        "why_default": weight.and_then(|w| w.why_default.as_deref()),
+        "daemon_weight": daemon,
+    });
+    format!("{value}\n")
+}
+
+/// What `cores --measure` prints: both rates and the new weight, or that none is needed.
+pub fn measure_text(measured: &Measure) -> String {
+    match measured {
+        Measure::OneKind => "one kind of core: no weight needed\n".to_owned(),
+        Measure::Stored { stored, path } => format!(
+            "performance {:.0} batches/s, efficiency {:.0} batches/s ({})\n\
+             efficiency core = {:.2}, stored in {}\n\
+             the daemon uses it after a restart\n",
+            stored.performance_rate,
+            stored.efficiency_rate,
+            stored.chip,
+            stored.efficiency_weight,
+            path.display()
+        ),
+    }
+}
+
 /// A few lines: the daemon, CPU, the three `some avg10` pressures, memory, each disk, each mount, each job
 /// (how long it has run at `now`, and its worktree), or that no job runs or waits.
 pub fn status_text(status: &Status, now: SystemTime) -> String {
@@ -150,9 +211,15 @@ pub fn status_text(status: &Status, now: SystemTime) -> String {
         m.cpu.efficiency_busy,
     ) {
         (Some(p), Some(p_busy), Some(e), Some(e_busy)) => format!(
-            ", {p} performance {}, {e} efficiency {}",
+            ", {p} performance {}, {e} efficiency {}, efficiency core = {:.2}{}",
             pct(p_busy),
-            pct(e_busy)
+            pct(e_busy),
+            m.cpu.weight(),
+            if m.cpu.efficiency_weight_measured.is_some() {
+                ""
+            } else {
+                " (default)"
+            }
         ),
         _ => String::new(),
     };
@@ -328,6 +395,7 @@ pub fn cancel_text(cancelled: &Cancelled, job: u64, grace_s: u64) -> Result<Stri
 mod tests {
     use super::*;
     use std::time::Duration;
+    use taskslash_core::cores::Stored;
     use taskslash_core::estimate::estimate;
     use taskslash_core::protocol::{Class, JobEnded, JobStatus, Kind, Launch};
     use taskslash_core::sampler::MachineSnapshot;
@@ -431,7 +499,97 @@ mod tests {
         assert_eq!(
             cpu_line(m),
             "cpu       42% busy on 10 threads (10 online), 4 performance 60%, 6 efficiency 20%, \
-             load 3.50 2.00 1.00"
+             efficiency core = 0.50 (default), load 3.50 2.00 1.00"
+        );
+    }
+
+    #[test]
+    fn a_two_kind_machine_with_a_measured_weight_shows_it() {
+        let mut m = machine();
+        m.cpu.threads = 10;
+        m.cpu.threads_online = 10;
+        m.cpu.performance_cores = Some(4);
+        m.cpu.efficiency_cores = Some(6);
+        m.cpu.performance_busy = Some(0.6);
+        m.cpu.efficiency_busy = Some(0.2);
+        m.cpu.efficiency_weight = Some(0.42);
+        m.cpu.efficiency_weight_measured = Some("2026-12-12T20:00:00.000Z".into());
+        assert_eq!(
+            cpu_line(m),
+            "cpu       42% busy on 10 threads (10 online), 4 performance 60%, 6 efficiency 20%, \
+             efficiency core = 0.42, load 3.50 2.00 1.00"
+        );
+    }
+
+    fn m5() -> Machine {
+        Machine {
+            chip: "Apple M5".into(),
+            performance_cores: 4,
+            efficiency_cores: 6,
+        }
+    }
+
+    #[test]
+    fn cores_says_the_weight_and_where_it_came_from() {
+        let measured = Weight {
+            value: 0.42,
+            measured_at: Some("2026-12-12T20:00:00.000Z".into()),
+            why_default: None,
+        };
+        assert_eq!(
+            cores_text(Some(&m5()), Some(&measured), Some(0.42)),
+            "4 performance cores, 6 efficiency cores (Apple M5)\n\
+             efficiency core = 0.42, measured 2026-12-12T20:00:00.000Z\n"
+        );
+        assert_eq!(
+            cores_text(Some(&m5()), Some(&measured), Some(0.5))
+                .lines()
+                .last(),
+            Some("the daemon uses 0.50; restart it to use the new weight")
+        );
+        let default = Weight {
+            value: 0.5,
+            measured_at: None,
+            why_default: Some("measured on Apple M4, this is Apple M5".into()),
+        };
+        assert_eq!(
+            cores_text(Some(&m5()), Some(&default), None).lines().nth(1),
+            Some("efficiency core = 0.50, default: measured on Apple M4, this is Apple M5")
+        );
+        assert_eq!(
+            cores_text(None, None, None),
+            "one kind of core: no weight needed\n"
+        );
+        assert_eq!(
+            cores_json(None, None, None),
+            "{\"daemon_weight\":null,\"efficiency_weight\":null,\"machine\":null,\"measured_at\":null,\"why_default\":null}\n"
+        );
+    }
+
+    #[test]
+    fn measure_prints_both_rates_and_the_new_weight() {
+        let stored = Stored {
+            efficiency_weight: 0.42,
+            performance_rate: 6512.0,
+            efficiency_rate: 2735.0,
+            chip: "Apple M5".into(),
+            performance_cores: 4,
+            efficiency_cores: 6,
+            measured_at: "2026-12-12T20:00:00.000Z".into(),
+        };
+        let text = measure_text(&Measure::Stored {
+            stored,
+            path: "/s/cores.json".into(),
+        });
+        assert_eq!(
+            text,
+            "performance 6512 batches/s, efficiency 2735 batches/s (Apple M5)\n\
+             efficiency core = 0.42, stored in /s/cores.json\n\
+             the daemon uses it after a restart\n"
+        );
+        assert_eq!(
+            measure_text(&Measure::OneKind),
+            "one kind of core: no weight needed\n"
         );
     }
 

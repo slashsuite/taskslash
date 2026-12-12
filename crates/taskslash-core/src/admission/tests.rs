@@ -18,6 +18,8 @@ pub(crate) fn machine() -> MachineSnapshot {
             efficiency_cores: None,
             performance_busy: None,
             efficiency_busy: None,
+            efficiency_weight: None,
+            efficiency_weight_measured: None,
         },
         memory: Memory {
             total_mib: 65536,
@@ -398,7 +400,7 @@ fn apple(busy: f64) -> (MachineSnapshot, Use) {
     m.cpu.threads_online = 8;
     m.cpu.performance_cores = Some(4);
     m.cpu.efficiency_cores = Some(4);
-    m.cpu.capacity = crate::sampler::capacity(8, Some(4), Some(4));
+    m.cpu.capacity = crate::sampler::capacity(8, Some(4), Some(4), 0.5);
     m.cpu.busy = busy;
     let outside = unmanaged(&m, &Use::default());
     (m, outside)
@@ -440,4 +442,15 @@ fn efficiency_only_load_counts_at_the_weight_not_the_even_mix() {
         resource_of(&check(&m_even, &even, &[], &job, &limits)).0,
         Resource::Cpu
     );
+}
+
+#[test]
+fn a_measured_efficiency_weight_counts_efficiency_only_load_at_that_weight() {
+    // 4P+4E with every efficiency core busy: 4 * 0.25 = 1.0 thread, not the default 2.0.
+    let (mut m, _) = apple(0.5);
+    m.cpu.performance_busy = Some(0.0);
+    m.cpu.efficiency_busy = Some(1.0);
+    m.cpu.efficiency_weight = Some(0.25);
+    let weighed = unmanaged(&m, &Use::default());
+    assert!((weighed.cpu - 1.0).abs() < 1e-9, "{weighed:?}");
 }

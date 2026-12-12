@@ -329,6 +329,29 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Show what one efficiency core counts for against one performance core; measure it with
+    /// --measure.
+    ///
+    /// On a machine with both kinds of core, admission counts an efficiency core as this share of
+    /// a performance core. With no flag, it prints each kind's count and the weight from cores.json
+    /// (beside the database) when its chip and core counts match this machine, else the default
+    /// 0.5 and why; no daemon is needed. When a daemon answers with another weight, it says to
+    /// restart it.
+    ///
+    /// --measure runs a fixed integer loop on one thread for 1 s of its CPU time on each kind
+    /// (pinned with CPU affinity on Linux, with QoS on macOS), 3 rounds, and stores the ratio of
+    /// the median rates in cores.json. The daemon reads it at its next start. It refuses, exits 1
+    /// and stores nothing when the machine was over 15% busy in the second before, a macOS run kept
+    /// off its kind 3 times, or the weight is outside 0.1 to 1.0. A one-kind machine needs no
+    /// weight: it says so and exits 0.
+    Cores {
+        /// Measure this machine and store the weight.
+        #[arg(long)]
+        measure: bool,
+        /// Print the answer as one line of JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Run the daemon that admits and records jobs. Runs until killed.
     ///
     /// Normally runs as a user service.
@@ -667,6 +690,40 @@ fn dispatch(command: Commands) -> Result<i32, Error> {
         } => {
             let limit = usize::try_from(limit).unwrap_or(usize::MAX);
             history(&socket()?, key.as_deref(), json, limit, within.as_deref())
+        }
+        Commands::Cores { measure, json } => {
+            let text = if measure {
+                let measured = taskslash_core::cores::measure()?;
+                if json {
+                    format!(
+                        "{}\n",
+                        serde_json::to_string(&measured).map_err(|e| Error::new(e.to_string()))?
+                    )
+                } else {
+                    text::measure_text(&measured)
+                }
+            } else {
+                let machine = taskslash_core::cores::this_machine();
+                let weight = machine.as_ref().map(|m| {
+                    let read = taskslash_core::cores::path()
+                        .map_err(|e| e.to_string())
+                        .and_then(|p| taskslash_core::cores::read(&p));
+                    taskslash_core::cores::resolve(&read, m)
+                });
+                // The daemon's weight, when one answers (no daemon is fine).
+                let daemon = socket()
+                    .ok()
+                    .and_then(|s| taskslash_core::status(&s).ok())
+                    .and_then(|s| s.machine.cpu.efficiency_weight);
+                if json {
+                    text::cores_json(machine.as_ref(), weight.as_ref(), daemon)
+                } else {
+                    text::cores_text(machine.as_ref(), weight.as_ref(), daemon)
+                }
+            };
+            write!(io::stdout(), "{text}")
+                .map_err(|e| Error::new(format!("cannot write the answer: {e}")))?;
+            Ok(0)
         }
         Commands::Status { json } => {
             let status = taskslash_core::status(&socket()?)?;
