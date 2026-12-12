@@ -13,7 +13,7 @@ mod common;
 
 const BIN: &str = env!("CARGO_BIN_EXE_taskslash");
 
-/// The daemon, killed on drop.
+/// A child, the daemon or a writer, killed on drop.
 struct Daemon(Child);
 
 impl Drop for Daemon {
@@ -186,5 +186,73 @@ fn a_run_is_measured_by_its_process_group() {
             .is_some_and(|n| n >= 1),
         "{history}"
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Writes 1 MiB at a time, each synced to disk, rewinding every 64 MiB, until it is killed.
+const WRITER: &str = r#"open(my $f, "+>", $ENV{OUT}) or exit 9; my $mib = "x" x 1048576; while (1) { for (1 .. 64) { print $f $mib; $f->flush; $f->sync } seek($f, 0, 0) }"#;
+
+#[test]
+fn the_disks_show_with_their_write_rate() {
+    let dir = std::env::temp_dir().join(format!("tkmac-disk-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let daemon = |args: &[&str]| {
+        let mut command = taskslash(args);
+        command
+            .env("TASKSLASH_SOCKET", dir.join("d.sock"))
+            .env("TASKSLASH_DB", dir.join("runs.db"));
+        command
+    };
+    let _daemon = Daemon(
+        daemon(&["daemon"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("the daemon starts"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = json(&mut daemon(&["status", "--json"])) {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "no daemon in 10 s");
+        thread::sleep(Duration::from_millis(50));
+    };
+    let disks = status["machine"]["io"]["disks"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(!disks.is_empty(), "no disk: {status}");
+    assert!(
+        disks
+            .iter()
+            .all(|d| d["name"].as_str().is_some_and(|n| n.starts_with("disk"))),
+        "not BSD names: {status}"
+    );
+
+    let writer = Daemon(
+        Command::new("perl")
+            .args(["-MIO::Handle", "-e", WRITER])
+            .env("OUT", dir.join("written"))
+            .spawn()
+            .expect("the writer starts"),
+    );
+    // A loaded machine samples late, so poll for up to 10 s.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = json(&mut daemon(&["status", "--json"])).expect("status");
+        let disks = &status["machine"]["io"]["disks"];
+        let writing = disks.as_array().is_some_and(|d| {
+            d.iter()
+                .any(|d| d["write_mib_s"].as_f64().is_some_and(|w| w > 0.0))
+        });
+        if writing {
+            eprintln!("disks while writing: {disks}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "no write rate in 10 s: {disks}");
+        thread::sleep(Duration::from_millis(250));
+    }
+    drop(writer);
     let _ = fs::remove_dir_all(&dir);
 }

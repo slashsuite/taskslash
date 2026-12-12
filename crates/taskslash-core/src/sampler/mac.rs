@@ -1,13 +1,30 @@
-//! The real sampler on macOS, over `sysctl` and the Mach host calls. macOS has no pressure stall
-//! figures and no per-disk counters to read without privileges. CPU pressure is a stand-in from the
-//! load average over capacity ([`load_pressure`]: `some avg10` from the 1 minute load, `some avg60`
-//! from the 5 minute load, `full` 0); it lags a burst, since the 1 minute load is a decaying average,
-//! and it counts runnable threads, not stalled time. IO pressure is 0, the disk list is empty, and
-//! memory pressure is the kernel's own level, mapped onto `some avg10`.
+//! The real sampler on macOS, over `sysctl`, the Mach host calls and IOKit. macOS has no pressure
+//! stall figures. CPU pressure is a stand-in from the load average over capacity
+//! ([`load_pressure`]: `some avg10` from the 1 minute load, `some avg60` from the 5 minute load,
+//! `full` 0); it lags a burst, since the 1 minute load is a decaying average, and it counts runnable
+//! threads, not stalled time. IO pressure is 0, and memory pressure is the kernel's own level, mapped
+//! onto `some avg10`.
+//!
+//! The disks come from IOKit, as `iostat` reads them, with no privileges: the `Statistics` of each
+//! `IOBlockStorageDriver`, named by the BSD name of the whole disk under it (`disk0`). APFS volumes
+//! and synthesized containers have no driver of their own, so only physical disks show. A disk image
+//! (a mounted .dmg: an `AppleDiskImageDevice` or `IODiskImageBlockStorageDeviceInKernel`, or a device
+//! whose `Physical Interconnect` is `Virtual Interface` or whose `Physical Interconnect Location` is
+//! `File`) is skipped, as Linux skips loop devices. A virtual machine's own disk is kept: a GitHub
+//! macOS runner's `disk0` is an `AppleVirtIODiskStorageDevice` at location `Internal`, its only disk.
+//!
+//! `write_mib_s` is `Bytes (Write)` over the time between samples. `busy` is an estimate: the growth of
+//! `Total Time (Read)` plus `Total Time (Write)`, which sum each I/O's latency, over the elapsed time,
+//! clamped to 0..1. Parallel I/O counts once per request, so on an NVMe disk a modest queue reads as
+//! fully busy; it is not Linux `io_ticks`. Nothing gates on it.
+//!
+//! The write budget compares these device bytes with the bytes the managed jobs wrote. APFS caches
+//! and copies on write, so a cached burst can read as no machine writes (unmanaged floors at 0) and a
+//! later flush as unmanaged. Linux has the same mismatch.
 
 use super::{
-    Cpu, Io, MOUNTS_EVERY, MachineSampler, MachineSnapshot, Memory, Mount, capacity, load_pressure,
-    one_per_device, round, statvfs,
+    Cpu, Disk, Io, MIB, MOUNTS_EVERY, MachineSampler, MachineSnapshot, Memory, Mount, capacity,
+    load_pressure, one_per_device, round, statvfs,
 };
 use crate::procfs::{self, Pressure};
 use std::ffi::CStr;
@@ -26,6 +43,8 @@ pub struct MacSampler {
     previous: Option<Vec<(u64, u64)>>,
     mounts: Vec<Mount>,
     mounts_read: Option<Instant>,
+    /// Each disk's counters at the last sample, and when they were read.
+    disks: Option<(Instant, Vec<DiskCounters>)>,
 }
 
 impl MacSampler {
@@ -57,6 +76,7 @@ impl MacSampler {
             previous: None,
             mounts: Vec::new(),
             mounts_read: None,
+            disks: None,
         }
     }
 }
@@ -78,6 +98,14 @@ impl MachineSampler for MacSampler {
         if ticks.is_some() {
             self.previous = ticks;
         }
+        let counters = iokit::disk_counters();
+        let disks = match &self.disks {
+            Some((then, before)) => {
+                disk_rates(before, &counters, now.duration_since(*then).as_secs_f64())
+            }
+            None => disk_rates(&counters, &counters, 0.0),
+        };
+        self.disks = Some((now, counters));
         if self
             .mounts_read
             .is_none_or(|at| now.duration_since(at) >= MOUNTS_EVERY)
@@ -116,7 +144,7 @@ impl MachineSampler for MacSampler {
             },
             io: Io {
                 pressure: Pressure::default(),
-                disks: Vec::new(),
+                disks,
             },
             mounts: self.mounts.clone(),
             load,
@@ -132,6 +160,39 @@ fn pressure(level: Option<i32>) -> f64 {
         Some(4) => 50.0,
         _ => 0.0,
     }
+}
+
+/// One disk's counters since boot, from its driver's `Statistics`.
+#[derive(Debug, Clone, PartialEq)]
+struct DiskCounters {
+    name: String,
+    bytes_written: u64,
+    /// `Total Time (Read)` plus `Total Time (Write)`: the summed latency of every I/O.
+    io_time_ns: u64,
+}
+
+/// Each disk's busy estimate and write rate over `secs` seconds; 0 for a disk with no earlier
+/// reading or when no time passed. A disk that went away is dropped.
+fn disk_rates(before: &[DiskCounters], after: &[DiskCounters], secs: f64) -> Vec<Disk> {
+    after
+        .iter()
+        .map(|now| {
+            let then = before.iter().find(|c| c.name == now.name);
+            let (busy, write_mib_s) = match then {
+                Some(then) if secs > 0.0 => {
+                    let time = now.io_time_ns.saturating_sub(then.io_time_ns) as f64;
+                    let bytes = now.bytes_written.saturating_sub(then.bytes_written) as f64;
+                    ((time / (secs * 1e9)).clamp(0.0, 1.0), bytes / MIB / secs)
+                }
+                _ => (0.0, 0.0),
+            };
+            Disk {
+                name: now.name.clone(),
+                busy: round(busy, 3),
+                write_mib_s: round(write_mib_s, 2),
+            }
+        })
+        .collect()
 }
 
 /// The busy share of every CPU between two readings of (busy, total) ticks.
@@ -261,9 +322,318 @@ fn sysctl<T: Copy>(name: &CStr) -> Option<T> {
     }
 }
 
+/// The IOKit and `CoreFoundation` calls behind the disk counters.
+mod iokit {
+    use super::DiskCounters;
+    use std::ffi::{CStr, c_char, c_void};
+
+    type IoObject = u32;
+    type CfRef = *const c_void;
+
+    const CF_NUMBER_SINT64: isize = 4;
+    const CF_STRING_UTF8: u32 = 0x0800_0100;
+
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        fn IOServiceMatching(name: *const c_char) -> CfRef;
+        fn IOServiceGetMatchingServices(main: u32, matching: CfRef, iter: *mut IoObject) -> i32;
+        fn IOIteratorNext(iter: IoObject) -> IoObject;
+        fn IOObjectRelease(object: IoObject) -> i32;
+        fn IOObjectConformsTo(object: IoObject, class: *const c_char) -> i32;
+        fn IORegistryEntryCreateCFProperty(
+            entry: IoObject,
+            key: CfRef,
+            allocator: CfRef,
+            options: u32,
+        ) -> CfRef;
+        fn IORegistryEntryGetParentEntry(
+            entry: IoObject,
+            plane: *const c_char,
+            parent: *mut IoObject,
+        ) -> i32;
+        fn IORegistryEntryGetChildEntry(
+            entry: IoObject,
+            plane: *const c_char,
+            child: *mut IoObject,
+        ) -> i32;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringCreateWithCString(allocator: CfRef, text: *const c_char, encoding: u32)
+        -> CfRef;
+        fn CFStringGetCString(string: CfRef, buffer: *mut c_char, size: isize, encoding: u32)
+        -> u8;
+        fn CFDictionaryGetValue(dict: CfRef, key: CfRef) -> CfRef;
+        fn CFNumberGetValue(number: CfRef, kind: isize, value: *mut c_void) -> u8;
+        fn CFGetTypeID(object: CfRef) -> usize;
+        fn CFDictionaryGetTypeID() -> usize;
+        fn CFStringGetTypeID() -> usize;
+        fn CFNumberGetTypeID() -> usize;
+        fn CFRelease(object: CfRef);
+    }
+
+    const PLANE: &CStr = c"IOService";
+
+    /// A `CoreFoundation` object we own, released on drop.
+    struct Owned(CfRef);
+
+    impl Owned {
+        fn new(object: CfRef) -> Option<Self> {
+            (!object.is_null()).then_some(Self(object))
+        }
+
+        fn string(text: &CStr) -> Option<Self> {
+            // SAFETY: `text` is a valid C string; a null allocator is the default one.
+            Self::new(unsafe {
+                CFStringCreateWithCString(std::ptr::null(), text.as_ptr(), CF_STRING_UTF8)
+            })
+        }
+    }
+
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a non-null object from a Create call, released once.
+            unsafe { CFRelease(self.0) };
+        }
+    }
+
+    /// An IOKit object we own, released on drop.
+    struct Object(IoObject);
+
+    impl Drop for Object {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a live object handed to us with a reference, released once.
+            unsafe { IOObjectRelease(self.0) };
+        }
+    }
+
+    /// Whether `object` is of the `CoreFoundation` type `type_id`.
+    fn is(object: CfRef, type_id: usize) -> bool {
+        // SAFETY: `object` is a non-null `CoreFoundation` object.
+        !object.is_null() && unsafe { CFGetTypeID(object) } == type_id
+    }
+
+    /// The registry property `key` of `entry`, owned.
+    fn property(entry: IoObject, key: &CStr) -> Option<Owned> {
+        let key = Owned::string(key)?;
+        // SAFETY: `entry` is a live registry entry and `key` a live string; the result is ours.
+        Owned::new(unsafe { IORegistryEntryCreateCFProperty(entry, key.0, std::ptr::null(), 0) })
+    }
+
+    /// The value at `key` in `dict`, borrowed from it.
+    fn get(dict: &Owned, key: &CStr) -> Option<CfRef> {
+        // SAFETY: called with a live object.
+        if !is(dict.0, unsafe { CFDictionaryGetTypeID() }) {
+            return None;
+        }
+        let key = Owned::string(key)?;
+        // SAFETY: `dict` is a live dictionary and `key` a live string; the value is borrowed.
+        let value = unsafe { CFDictionaryGetValue(dict.0, key.0) };
+        (!value.is_null()).then_some(value)
+    }
+
+    fn number(dict: &Owned, key: &CStr) -> Option<u64> {
+        let value = get(dict, key)?;
+        // SAFETY: called with a live object.
+        if !is(value, unsafe { CFNumberGetTypeID() }) {
+            return None;
+        }
+        let mut n: i64 = 0;
+        // SAFETY: `value` is a live number and `n` has room for the 64 bit integer asked for.
+        let ok = unsafe { CFNumberGetValue(value, CF_NUMBER_SINT64, (&raw mut n).cast()) };
+        (ok != 0).then(|| u64::try_from(n).ok()).flatten()
+    }
+
+    fn string(object: CfRef) -> Option<String> {
+        // SAFETY: called with a live object.
+        if !is(object, unsafe { CFStringGetTypeID() }) {
+            return None;
+        }
+        let mut buffer = [0 as c_char; 256];
+        // SAFETY: `object` is a live string and `buffer` holds the size given.
+        let ok = unsafe {
+            CFStringGetCString(
+                object,
+                buffer.as_mut_ptr(),
+                buffer.len().cast_signed(),
+                CF_STRING_UTF8,
+            )
+        };
+        (ok != 0).then(|| {
+            // SAFETY: on success the buffer holds a NUL terminated string.
+            unsafe { CStr::from_ptr(buffer.as_ptr()) }
+                .to_string_lossy()
+                .into_owned()
+        })
+    }
+
+    /// Whether the device under `driver` is a disk image: one of the two disk image device classes,
+    /// or one whose interconnect is a `Virtual Interface` or whose location is a `File`.
+    fn is_disk_image(driver: IoObject) -> bool {
+        let mut parent: IoObject = 0;
+        // SAFETY: `driver` is live and `parent` a valid out-pointer.
+        if unsafe { IORegistryEntryGetParentEntry(driver, PLANE.as_ptr(), &raw mut parent) } != 0 {
+            return false;
+        }
+        let parent = Object(parent);
+        for class in [
+            c"AppleDiskImageDevice",
+            c"IODiskImageBlockStorageDeviceInKernel",
+        ] {
+            // SAFETY: `parent` is live and the class name a valid C string.
+            if unsafe { IOObjectConformsTo(parent.0, class.as_ptr()) } != 0 {
+                return true;
+            }
+        }
+        let Some(protocol) = property(parent.0, c"Protocol Characteristics") else {
+            return false;
+        };
+        let text = |key| get(&protocol, key).and_then(string);
+        text(c"Physical Interconnect").is_some_and(|i| i == "Virtual Interface")
+            || text(c"Physical Interconnect Location").is_some_and(|l| l == "File")
+    }
+
+    /// The BSD name of the whole disk the driver serves: its first child, the disk's `IOMedia`.
+    fn bsd_name(driver: IoObject) -> Option<String> {
+        let mut child: IoObject = 0;
+        // SAFETY: `driver` is live and `child` a valid out-pointer.
+        if unsafe { IORegistryEntryGetChildEntry(driver, PLANE.as_ptr(), &raw mut child) } != 0 {
+            return None;
+        }
+        let child = Object(child);
+        string(property(child.0, c"BSD Name")?.0)
+    }
+
+    /// One driver's counters, or `None` for a disk image or a driver without statistics or a name.
+    fn counters(driver: IoObject) -> Option<DiskCounters> {
+        if is_disk_image(driver) {
+            return None;
+        }
+        let stats = property(driver, c"Statistics")?;
+        let time = number(&stats, c"Total Time (Read)")?
+            .saturating_add(number(&stats, c"Total Time (Write)")?);
+        Some(DiskCounters {
+            name: bsd_name(driver)?,
+            bytes_written: number(&stats, c"Bytes (Write)")?,
+            io_time_ns: time,
+        })
+    }
+
+    /// Every physical disk's counters, sorted by name; empty when IOKit cannot be read.
+    pub(super) fn disk_counters() -> Vec<DiskCounters> {
+        let mut iter: IoObject = 0;
+        // SAFETY: the class name is a valid C string; the matching dictionary is consumed by
+        // IOServiceGetMatchingServices, so it is not released here. 0 is the default main port.
+        let status = unsafe {
+            let matching = IOServiceMatching(c"IOBlockStorageDriver".as_ptr());
+            if matching.is_null() {
+                return Vec::new();
+            }
+            IOServiceGetMatchingServices(0, matching, &raw mut iter)
+        };
+        if status != 0 {
+            return Vec::new();
+        }
+        let iter = Object(iter);
+        let mut disks = Vec::new();
+        loop {
+            // SAFETY: `iter` is a live iterator; each object it gives is ours to release.
+            let next = unsafe { IOIteratorNext(iter.0) };
+            if next == 0 {
+                break;
+            }
+            let driver = Object(next);
+            disks.extend(counters(driver.0));
+        }
+        disks.sort_by(|a, b| a.name.cmp(&b.name));
+        disks
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn counters(name: &str, mib_written: u64, io_time_ms: u64) -> DiskCounters {
+        DiskCounters {
+            name: name.into(),
+            bytes_written: mib_written << 20,
+            io_time_ns: io_time_ms * 1_000_000,
+        }
+    }
+
+    #[test]
+    fn the_first_reading_has_no_rates() {
+        let now = [counters("disk0", 500, 9_000)];
+        let rows = disk_rates(&now, &now, 0.0);
+        assert_eq!(
+            rows,
+            [Disk {
+                name: "disk0".into(),
+                busy: 0.0,
+                write_mib_s: 0.0
+            }]
+        );
+    }
+
+    #[test]
+    fn a_known_delta_gives_its_rate_and_busy_share() {
+        // 200 MiB and 500 ms of I/O time in 2 s.
+        let rows = disk_rates(
+            &[counters("disk0", 100, 1_000)],
+            &[counters("disk0", 300, 1_500)],
+            2.0,
+        );
+        assert_eq!(
+            rows,
+            [Disk {
+                name: "disk0".into(),
+                busy: 0.25,
+                write_mib_s: 100.0
+            }]
+        );
+    }
+
+    #[test]
+    fn busy_is_clamped_and_a_counter_going_back_reads_0() {
+        // 4 s of summed latency in 1 s: parallel I/O, capped at 1.
+        let rows = disk_rates(
+            &[counters("disk0", 10, 0)],
+            &[counters("disk0", 5, 4_000)],
+            1.0,
+        );
+        assert_eq!(
+            rows,
+            [Disk {
+                name: "disk0".into(),
+                busy: 1.0,
+                write_mib_s: 0.0
+            }]
+        );
+    }
+
+    #[test]
+    fn a_disk_that_appears_reads_0_and_one_that_goes_away_is_dropped() {
+        let before = [counters("disk0", 0, 0), counters("disk4", 0, 0)];
+        let after = [counters("disk0", 10, 0), counters("disk6", 900, 900)];
+        let rows = disk_rates(&before, &after, 1.0);
+        assert_eq!(
+            rows,
+            [
+                Disk {
+                    name: "disk0".into(),
+                    busy: 0.0,
+                    write_mib_s: 10.0
+                },
+                Disk {
+                    name: "disk6".into(),
+                    busy: 0.0,
+                    write_mib_s: 0.0
+                },
+            ]
+        );
+    }
 
     #[test]
     fn the_pressure_level_maps_to_some_avg10() {
