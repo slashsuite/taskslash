@@ -90,7 +90,7 @@ fn count(name: &CStr) -> Option<usize> {
 /// which kind comes from the device tree, checked against these counts. A process may run on every
 /// CPU on macOS, so these are also the allowed CPUs of each kind.
 pub(crate) fn core_kinds() -> Option<CoreKinds> {
-    if !count(c"hw.nperflevels").is_some_and(|n| n >= 2) {
+    if count(c"hw.nperflevels").is_none_or(|n| n < 2) {
         return None;
     }
     let (p, e) = (
