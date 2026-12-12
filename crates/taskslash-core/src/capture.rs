@@ -28,8 +28,6 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
-#[cfg(target_os = "macos")]
-use std::time::Instant;
 
 /// `TIOCSCTTY` as `ioctl` takes it: a `c_uint` on macOS, the request type already on Linux.
 #[cfg(target_os = "macos")]
@@ -55,6 +53,16 @@ fn settle_signal() -> libc::c_int {
 /// yet. macOS's `sigwait` gives no sender, so this tells the forwarder which ones are the client's.
 #[cfg(target_os = "macos")]
 static OWN_STOPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The signal that ends a tick of the forwarder's wait on macOS ([`next_signal`]), sent to its
+/// thread alone.
+#[cfg(target_os = "macos")]
+const TICK: libc::c_int = libc::SIGUSR1;
+/// The number of the tick the forwarder last armed, and of the last one sent.
+#[cfg(target_os = "macos")]
+static TICKS: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "macos")]
+static FIRED: AtomicU64 = AtomicU64::new(0);
 
 /// How long the copy loop waits for more output once the command has exited, and its poll period.
 pub(crate) const DRAIN: Duration = Duration::from_millis(100);
@@ -254,6 +262,8 @@ fn held_signals(piped: bool) -> libc::sigset_t {
         }
         libc::sigaddset(&raw mut set, libc::SIGWINCH);
         libc::sigaddset(&raw mut set, libc::SIGTTOU);
+        #[cfg(target_os = "macos")]
+        libc::sigaddset(&raw mut set, TICK);
         set
     }
 }
@@ -330,44 +340,47 @@ fn next_signal(wanted: libc::sigset_t, tick: bool) -> (libc::c_int, bool) {
     }
 }
 
-/// As on Linux, but macOS has neither `sigtimedwait` nor a sender in `sigwait`. A tick is a 10 ms
-/// poll of `sigpending` until one of `wanted` is pending, then `sigwait`, which takes the lowest
-/// pending one as Linux does, so [`settle_signal`] still comes after the signals sent before it. Only
-/// this thread waits for `wanted`, so a pending one is still there for the `sigwait`. A SIGTSTP is
-/// the client's own while [`OWN_STOPS`] counts one.
+/// As on Linux, but macOS has neither `sigtimedwait` nor a sender in `sigwait`. Its `sigpending`
+/// shows only the calling thread's signals, and one sent to the process that every thread holds
+/// waits on another thread, so a tick cannot poll it: a thread of its own sends this one [`TICK`]
+/// after [`DRAIN`] instead, and `sigwait`, which sees every thread's, waits for both. It takes the
+/// lowest pending one as Linux does, so [`settle_signal`] still comes after the signals sent before
+/// it. A SIGTSTP is the client's own while [`OWN_STOPS`] counts one.
 #[cfg(target_os = "macos")]
 fn next_signal(wanted: libc::sigset_t, tick: bool) -> (libc::c_int, bool) {
-    let deadline = tick.then(|| Instant::now() + DRAIN);
-    if let Some(deadline) = deadline {
-        while !pending(&wanted) {
-            if Instant::now() >= deadline {
+    let armed = tick.then(|| {
+        let n = TICKS.fetch_add(1, Ordering::AcqRel) + 1;
+        // SAFETY: only reads this thread's id.
+        let forwarder = unsafe { libc::pthread_self() };
+        thread::spawn(move || {
+            thread::sleep(DRAIN);
+            if TICKS.load(Ordering::Acquire) == n {
+                // A late one of an earlier wait must not put the number back.
+                FIRED.fetch_max(n, Ordering::AcqRel);
+                // SAFETY: the forwarder's thread lives until the process exits and holds TICK.
+                unsafe { libc::pthread_kill(forwarder, TICK) };
+            }
+        });
+        n
+    });
+    loop {
+        let mut signal = 0;
+        // SAFETY: `wanted` is initialised and blocked in this thread; `signal` outlives the call.
+        if unsafe { libc::sigwait(&raw const wanted, &raw mut signal) } != 0 {
+            return (0, false);
+        }
+        if signal == TICK {
+            // One armed for an earlier wait, sent before that wait took another signal, is stale.
+            if armed.is_some_and(|n| FIRED.load(Ordering::Acquire) == n) {
                 return (0, false);
             }
-            thread::sleep(Duration::from_millis(10));
+            continue;
         }
-    }
-    let mut signal = 0;
-    // SAFETY: `wanted` is initialised and blocked in every thread; `signal` outlives the call.
-    if unsafe { libc::sigwait(&raw const wanted, &raw mut signal) } != 0 {
-        return (0, false);
-    }
-    let own = signal == libc::SIGTSTP
-        && OWN_STOPS
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
-            .is_ok();
-    (signal, own)
-}
-
-/// Whether one of `wanted` is pending for this process.
-#[cfg(target_os = "macos")]
-fn pending(wanted: &libc::sigset_t) -> bool {
-    // SAFETY: sigpending fills a local set; sigismember only reads initialised sets.
-    unsafe {
-        let mut set = std::mem::zeroed::<libc::sigset_t>();
-        libc::sigpending(&raw mut set);
-        (1..32).any(|signal| {
-            libc::sigismember(&raw const set, signal) == 1 && libc::sigismember(wanted, signal) == 1
-        })
+        let own = signal == libc::SIGTSTP
+            && OWN_STOPS
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                .is_ok();
+        return (signal, own);
     }
 }
 
