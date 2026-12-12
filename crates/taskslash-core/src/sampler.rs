@@ -22,9 +22,7 @@ mod mac;
 #[cfg(target_os = "macos")]
 pub use mac::MacSampler;
 #[cfg(target_os = "macos")]
-pub(crate) use mac::{
-    busy_over, busy_share as mac_busy_share, chip as mac_chip, core_kinds, cpu_ticks,
-};
+pub(crate) use mac::{busy_over, chip as mac_chip, core_kinds, cpu_ticks};
 
 /// Something that can say what the machine is doing now.
 pub trait MachineSampler: Send {
