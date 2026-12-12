@@ -13,6 +13,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod common;
+#[expect(dead_code, reason = "this file uses only `gone`")]
+#[path = "common/filter.rs"]
+mod filter;
 #[path = "common/pty.rs"]
 mod pty;
 
@@ -257,17 +260,37 @@ impl Drop for Shell {
             unsafe { libc::kill(pid, libc::SIGKILL) };
         }
         // A double fork leaves the tree but stays in the shell's session, whose id is the shell's
-        // pid. Linux only: macOS pkill has no -s, and the tests that double fork are Linux only.
-        if cfg!(target_os = "linux") {
+        // pid. macOS pkill has no -s, so there every pid is asked for its session.
+        #[cfg(target_os = "linux")]
+        {
             let session = self.bash.id().to_string();
             let _ = Command::new("pkill")
                 .args(["-KILL", "-s", &session])
                 .status();
         }
+        #[cfg(target_os = "macos")]
+        for pid in in_session(self.bash.id().cast_signed()) {
+            // SAFETY: kill takes no pointer.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
         let _ = self.bash.wait();
         let _ = self.daemon.wait();
         let _ = fs::remove_dir_all(&self.dir);
     }
+}
+
+/// Every process in session `session`, from `proc_listallpids` and `getsid`. Not
+/// `proc_listpgrppids`: a double-forked process is in a group of its own.
+#[cfg(target_os = "macos")]
+fn in_session(session: libc::pid_t) -> Vec<libc::pid_t> {
+    let mut pids: Vec<libc::pid_t> = vec![0; 1 << 16];
+    let bytes = libc::c_int::try_from(pids.len() * size_of::<libc::pid_t>()).unwrap();
+    // SAFETY: `pids` has room for `bytes` bytes; the call returns how many pids it wrote.
+    let n = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+    pids.truncate(usize::try_from(n).unwrap_or(0));
+    // SAFETY: getsid only reads; a process that is gone is -1.
+    pids.retain(|&pid| pid > 0 && unsafe { libc::getsid(pid) } == session);
+    pids
 }
 
 /// Whether process `pid` is stopped.
@@ -464,8 +487,6 @@ fn a_backgrounded_command_that_reads_the_terminal_gets_it_after_fg() {
 /// Runs `command` (after `run --`) in the background of a live terminal, in a group whose parent has
 /// exited, so nothing can bring it to the foreground. It must end with `code` and leave no job, and
 /// its stderr must be the one line that says why.
-// Linux only: only the Linux-only tests use it.
-#[cfg(target_os = "linux")]
 fn an_orphan_ends_with(code: &str, command: &str) {
     let mut shell = Shell::start();
     // Two jobs that never ran before would wait for each other.
@@ -492,14 +513,10 @@ fn an_orphan_ends_with(code: &str, command: &str) {
         shell.jobs() == serde_json::json!([])
     });
     let pid = shell.pid();
-    shell.until("the command to be gone", |_| {
-        fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| stat.contains(") Z "))
-    });
+    shell.until("the command to be gone", |_| filter::gone(&pid));
     shell.answers();
 }
 
-// Linux only: macOS terminal and job control (pty, process groups, SIGTTIN) come in a later slice.
-#[cfg(target_os = "linux")]
 #[test]
 fn an_orphaned_background_command_that_uses_the_terminal_is_hung_up() {
     for asks in ["read x", "stty -echo"] {
@@ -510,8 +527,6 @@ fn an_orphaned_background_command_that_uses_the_terminal_is_hung_up() {
     }
 }
 
-// Linux only: macOS terminal and job control (pty, process groups, SIGTTIN) come in a later slice.
-#[cfg(target_os = "linux")]
 #[test]
 fn an_orphaned_background_command_that_ignores_the_hangup_is_killed() {
     an_orphan_ends_with(
@@ -520,8 +535,6 @@ fn an_orphaned_background_command_that_ignores_the_hangup_is_killed() {
     );
 }
 
-// Linux only: macOS terminal and job control (pty, process groups, SIGTTIN) come in a later slice.
-#[cfg(target_os = "linux")]
 #[test]
 fn an_orphaned_nested_run_whose_command_reads_the_terminal_is_hung_up() {
     an_orphan_ends_with(
@@ -530,12 +543,10 @@ fn an_orphaned_nested_run_whose_command_reads_the_terminal_is_hung_up() {
     );
 }
 
-// Linux only: macOS terminal and job control (pty, process groups, SIGTTIN) come in a later slice.
-#[cfg(target_os = "linux")]
 #[test]
 fn an_orphaned_command_is_hung_up_when_nobody_reads_stderr() {
     let mut shell = Shell::start();
-    shell.enter("mkfifo full; exec 3<>full; dd if=/dev/zero of=full bs=4096 count=1024 oflag=nonblock conv=notrunc 2>dd");
+    shell.enter("mkfifo full; exec 3<>full; perl -MFcntl -e 'sysopen(my $f, \"full\", O_WRONLY | O_NONBLOCK) or die; 1 while syswrite($f, \"\\0\" x 4096)' 2>dd");
     shell.see(PROMPT);
     shell.enter("( (\"$BIN\" run -- sh -c 'echo $$ >pid; until [ -e go ]; do sleep 0.05; done; read x'; echo $? >code) </dev/tty >out 2>&3 & )");
     shell.pid();

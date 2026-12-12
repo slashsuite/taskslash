@@ -1090,7 +1090,7 @@ fn forward_input(to_master: OwnedFd) {
     });
 }
 
-/// A process, as `/proc/<pid>/stat` tells it.
+/// A process, as `/proc/<pid>/stat` tells it on Linux and libproc with `getsid` on macOS.
 struct Process {
     stopped: bool,
     /// Over, and only waiting to be reaped.
@@ -1101,6 +1101,7 @@ struct Process {
 }
 
 impl Process {
+    #[cfg(target_os = "linux")]
     fn read(pid: libc::pid_t) -> Option<Self> {
         let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
         let stat = String::from_utf8_lossy(&stat);
@@ -1116,11 +1117,32 @@ impl Process {
             session: number(3)?,
         })
     }
+
+    /// macOS reads no per-thread state, so a process whose main thread ended while others run
+    /// reads as live here, where Linux reads it as dead.
+    #[cfg(target_os = "macos")]
+    fn read(pid: libc::pid_t) -> Option<Self> {
+        let info = crate::proc::info(pid)?;
+        let dead = info.state == crate::proc::State::Zombie;
+        // SAFETY: getsid only reads; a process that is gone is -1.
+        let session = unsafe { libc::getsid(pid) };
+        if session < 0 && !dead {
+            return None;
+        }
+        Some(Self {
+            dead,
+            stopped: info.state == crate::proc::State::Stopped,
+            parent: info.ppid,
+            group: info.pgid,
+            session,
+        })
+    }
 }
 
 /// Whether the client's process group is orphaned, by the kernel's rule: no live member has a parent
 /// in another group of the same session, which is where a shell that could continue it would be.
 /// False when `/proc` does not tell.
+#[cfg(target_os = "linux")]
 fn orphaned() -> bool {
     // SAFETY: these only read.
     let (pid, own, session) = unsafe { (libc::getpid(), libc::getpgrp(), libc::getsid(0)) };
@@ -1134,9 +1156,40 @@ fn orphaned() -> bool {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return false;
     };
-    !entries
-        .flatten()
-        .filter_map(|entry| Process::read(entry.file_name().to_str()?.parse().ok()?))
+    !held_by_a_shell(
+        entries
+            .flatten()
+            .filter_map(|entry| Process::read(entry.file_name().to_str()?.parse().ok()?)),
+        own,
+        session,
+    )
+}
+
+/// As on Linux, with the group's members from libproc. No pid namespace check: macOS has none.
+#[cfg(target_os = "macos")]
+fn orphaned() -> bool {
+    // SAFETY: these only read.
+    let (own, session) = unsafe { (libc::getpgrp(), libc::getsid(0)) };
+    if own <= 0 || session <= 0 {
+        return false;
+    }
+    !held_by_a_shell(
+        crate::proc::group_members(own)
+            .into_iter()
+            .filter_map(Process::read),
+        own,
+        session,
+    )
+}
+
+/// Whether a live member of group `own` among `processes` has a parent in another group of
+/// `session`.
+fn held_by_a_shell(
+    processes: impl Iterator<Item = Process>,
+    own: libc::pid_t,
+    session: libc::pid_t,
+) -> bool {
+    processes
         .filter(|member| member.group == own && !member.dead && member.parent > 0)
         // SAFETY: getsid and getpgid only read; a process that is gone is -1.
         .any(|member| unsafe {
@@ -1214,6 +1267,12 @@ fn wait_for_terminal(
         suspend(signal, group);
         // A SIGHUP that came meanwhile reaches the command before it is continued and asks again.
         forwarder.settle();
+        // macOS marks a signal sent to a stopped group pending some time after kill returns, so a
+        // command continued at once can read again and stop before its forwarded SIGHUP lands.
+        #[cfg(target_os = "macos")]
+        if forwarder.stop.asked() {
+            thread::sleep(Duration::from_millis(50));
+        }
         return true;
     }
     if !foreground_may_return() {
@@ -1375,9 +1434,8 @@ mod tests {
 
     /// Whether `pid` is gone, or a zombie nobody has reaped yet.
     fn gone(pid: &str) -> bool {
-        std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
-            stat.rsplit(") ").next().is_some_and(|s| s.starts_with('Z'))
-        })
+        crate::proc::info(pid.parse().unwrap())
+            .is_none_or(|info| info.state == crate::proc::State::Zombie)
     }
 
     /// A pipe with `bytes` written into it and its write end closed: its read end.

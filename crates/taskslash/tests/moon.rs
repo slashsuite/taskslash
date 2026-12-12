@@ -471,6 +471,7 @@ process.exit(moon.exitCode ?? 1);
 }
 
 /// The processes (not zombies) but `except` whose working directory is `dir` or under it.
+#[cfg(target_os = "linux")]
 fn processes_in(dir: &Path, except: u32) -> Vec<String> {
     let Ok(entries) = fs::read_dir("/proc") else {
         return Vec::new();
@@ -489,6 +490,31 @@ fn processes_in(dir: &Path, except: u32) -> Vec<String> {
         })
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect()
+}
+
+/// The processes (not zombies) but `except` whose working directory is `dir` or under it, as
+/// `lsof` lists them. The kernel names the directory by its real path (`/private/var/...`).
+#[cfg(target_os = "macos")]
+fn processes_in(dir: &Path, except: u32) -> Vec<String> {
+    let dir = dir.canonicalize().unwrap();
+    // lsof exits 1 when some process could not be read, so its status says nothing here.
+    let out = Command::new("lsof")
+        .args(["-n", "-P", "-w", "-d", "cwd", "-F", "pn"])
+        .output()
+        .expect("lsof runs");
+    let mut found = Vec::new();
+    let mut pid = None;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some(p) = line.strip_prefix('p') {
+            pid = p.parse::<u32>().ok();
+        } else if let (Some(path), Some(p)) = (line.strip_prefix('n'), pid)
+            && p != except
+            && Path::new(path).starts_with(&dir)
+        {
+            found.push(p.to_string());
+        }
+    }
+    found
 }
 
 /// A `taskslash moon` killed after it forks moon and before it has told the daemon moon's pid (the
