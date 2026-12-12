@@ -234,7 +234,7 @@ fn the_disks_show_with_their_write_rate() {
         .unwrap_or_default();
     assert!(!disks.is_empty(), "no disk: {status}");
 
-    let _writer = Killed(
+    let writer = Killed(
         Command::new("perl")
             .args(["-MIO::Handle", "-e", WRITER])
             .env("OUT", dir.join("written"))
@@ -257,6 +257,6 @@ fn the_disks_show_with_their_write_rate() {
         assert!(Instant::now() < deadline, "no write rate in 10 s: {disks}");
         thread::sleep(Duration::from_millis(250));
     }
-    drop(_writer);
+    drop(writer);
     let _ = fs::remove_dir_all(&dir);
 }
