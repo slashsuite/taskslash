@@ -1118,14 +1118,24 @@ impl Process {
         })
     }
 
-    /// macOS reads no per-thread state, so a process whose main thread ended while others run
-    /// reads as live here, where Linux reads it as dead.
+    /// macOS has no form of Linux's thread check: it makes a process a zombie only once every
+    /// thread has ended, so a main thread that ended while others run reads as live on both.
+    /// `getsid` fails on a zombie there, so a zombie's session is its group's, else its parent's.
     #[cfg(target_os = "macos")]
     fn read(pid: libc::pid_t) -> Option<Self> {
         let info = crate::proc::info(pid)?;
         let dead = info.state == crate::proc::State::Zombie;
+        let candidates = if dead {
+            [pid, info.pgid, info.ppid]
+        } else {
+            [pid; 3]
+        };
         // SAFETY: getsid only reads; a process that is gone is -1.
-        let session = unsafe { libc::getsid(pid) };
+        let session = candidates
+            .into_iter()
+            .map(|pid| unsafe { libc::getsid(pid) })
+            .find(|&session| session >= 0)
+            .unwrap_or(-1);
         if session < 0 && !dead {
             return None;
         }
@@ -1267,12 +1277,6 @@ fn wait_for_terminal(
         suspend(signal, group);
         // A SIGHUP that came meanwhile reaches the command before it is continued and asks again.
         forwarder.settle();
-        // macOS marks a signal sent to a stopped group pending some time after kill returns, so a
-        // command continued at once can read again and stop before its forwarded SIGHUP lands.
-        #[cfg(target_os = "macos")]
-        if forwarder.stop.asked() {
-            thread::sleep(Duration::from_millis(50));
-        }
         return true;
     }
     if !foreground_may_return() {
@@ -1312,6 +1316,7 @@ fn say_hung_up() {
 /// nothing can bring to the client's group, it is hung up, and killed if it asks again.
 fn wait(pid: libc::pid_t, caller: &Caller, forwarder: &Forwarder) -> io::Result<ExitStatus> {
     let mut hung_up = false;
+    let mut late_hangups = LATE_HANGUPS;
     loop {
         let mut status = 0;
         // SAFETY: waits for our own child; `status` is written.
@@ -1332,6 +1337,13 @@ fn wait(pid: libc::pid_t, caller: &Caller, forwarder: &Forwarder) -> io::Result<
             let piped = forwarder.master.is_none();
             let asks = piped && tty && matches!(signal, libc::SIGTTIN | libc::SIGTTOU);
             if asks && hung_up {
+                if late_hangups > 0 {
+                    late_hangups -= 1;
+                    forwarder.forward(libc::SIGHUP);
+                    // SAFETY: continues the command's group.
+                    unsafe { libc::kill(-pid, libc::SIGCONT) };
+                    continue;
+                }
                 // SAFETY: kills the command's group.
                 unsafe { libc::kill(-pid, libc::SIGKILL) };
                 continue;
@@ -1384,6 +1396,15 @@ fn wait(pid: libc::pid_t, caller: &Caller, forwarder: &Forwarder) -> io::Result<
         return Ok(ExitStatus::from_raw(status));
     }
 }
+
+/// How many times a hung-up command that asks for the terminal again is hung up once more before it
+/// is killed. macOS can hand a stopped process a SIGHUP after the SIGCONT sent after it, so a nested
+/// `taskslash run` may continue its own command before it has the SIGHUP to pass on; that command
+/// then asks once more, and dies of the second SIGHUP. Linux hands them over in order.
+#[cfg(target_os = "linux")]
+const LATE_HANGUPS: u8 = 0;
+#[cfg(target_os = "macos")]
+const LATE_HANGUPS: u8 = 1;
 
 /// A pseudo-terminal with the caller's stdout's settings and window size: (master, slave), both
 /// close-on-exec.
