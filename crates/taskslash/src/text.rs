@@ -143,8 +143,21 @@ pub fn status_text(status: &Status, now: SystemTime) -> String {
     let m = &status.machine;
     let pct = |share: f64| format!("{:.0}%", share * 100.0);
     let mut out = daemon_line(status.daemon.as_ref(), now);
+    let kinds = match (
+        m.cpu.performance_cores,
+        m.cpu.performance_busy,
+        m.cpu.efficiency_cores,
+        m.cpu.efficiency_busy,
+    ) {
+        (Some(p), Some(p_busy), Some(e), Some(e_busy)) => format!(
+            ", {p} performance {}, {e} efficiency {}",
+            pct(p_busy),
+            pct(e_busy)
+        ),
+        _ => String::new(),
+    };
     out.push_str(&format!(
-        "cpu       {} busy on {} threads ({} online), load {:.2} {:.2} {:.2}\n",
+        "cpu       {} busy on {} threads ({} online){kinds}, load {:.2} {:.2} {:.2}\n",
         pct(m.cpu.busy),
         m.cpu.threads,
         m.cpu.threads_online,
@@ -382,6 +395,44 @@ mod tests {
             moon_hash: None,
             log_path: None,
         }
+    }
+
+    fn cpu_line(machine: MachineSnapshot) -> String {
+        let status = Status {
+            daemon: None,
+            machine,
+            jobs: vec![],
+            waiting: vec![],
+        };
+        status_text(&status, midnight())
+            .lines()
+            .find(|line| line.starts_with("cpu"))
+            .unwrap()
+            .to_owned()
+    }
+
+    #[test]
+    fn a_one_kind_machine_shows_its_cpu_line_as_before() {
+        assert_eq!(
+            cpu_line(machine()),
+            "cpu       42% busy on 16 threads (16 online), load 3.50 2.00 1.00"
+        );
+    }
+
+    #[test]
+    fn a_two_kind_machine_shows_each_kind_and_its_busy_share() {
+        let mut m = machine();
+        m.cpu.threads = 10;
+        m.cpu.threads_online = 10;
+        m.cpu.performance_cores = Some(4);
+        m.cpu.efficiency_cores = Some(6);
+        m.cpu.performance_busy = Some(0.6);
+        m.cpu.efficiency_busy = Some(0.2);
+        assert_eq!(
+            cpu_line(m),
+            "cpu       42% busy on 10 threads (10 online), 4 performance 60%, 6 efficiency 20%, \
+             load 3.50 2.00 1.00"
+        );
     }
 
     #[test]

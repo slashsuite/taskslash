@@ -303,12 +303,15 @@ Three resources count: CPU (threads), memory (MiB) and disk writes (MiB/s).
   and writes over the last 5 seconds, memory at its peak so far; an unmeasured job counts at its
   estimate), plus **unmanaged** use: what the machine shows minus what the jobs use now (an
   unmeasured job at its estimate, so it is not counted twice), floored at 0, the mean of the last
-  30 one second samples. Machine CPU is `cpu.busy` times `cpu.capacity` (a first cut: it takes
-  the busy share as an even mix of both core kinds), memory `total_mib - available_mib`, writes the
+  30 one second samples. Machine CPU is `cpu.busy` times `cpu.capacity`; on a machine with both
+  core kinds it counts each kind at its own busy share, `performance_busy` times the performance
+  cores plus 0.5 times `efficiency_busy` times the efficiency cores, so work on the efficiency
+  cores alone counts at their weight. Memory is `total_mib - available_mib`, writes the
   sum over the disks.
 - **Capacity:** `cpu.capacity` is `cpu.threads` (the CPUs the daemon may use). Where the machine
-  has performance and efficiency cores (Apple silicon), it is the performance cores plus 0.5 times
-  the efficiency cores (`EFFICIENCY_WEIGHT`), so an efficiency core counts for half a thread.
+  has performance and efficiency cores (Apple silicon, or an Intel hybrid CPU on Linux, whose
+  `/sys/devices/cpu_core/cpus` and `/sys/devices/cpu_atom/cpus` list each kind), it is the
+  performance cores plus 0.5 times the efficiency cores, counted in logical CPUs (`EFFICIENCY_WEIGHT`), so an efficiency core counts for half a thread.
 - **A job fits** when, for every resource, committed plus its estimate is within the budget.
 - **Pressure gates:** while any holds nothing starts (but see the wait cap below): CPU `some avg10` over 40, memory `some avg10` over 5,
   I/O `full avg10` over 5 or `some avg10` over 25, `available_mib` under 10% of `total_mib`, a
@@ -429,6 +432,8 @@ the first one); `as normal` is a class waiting has raised.
 | `machine.sampled_at` | when the reading was taken, RFC 3339 UTC |
 | `cpu.threads` | the CPUs the daemon may run on (its `Cpus_allowed_list`): the budget jobs can use, which can be fewer than are online |
 | `cpu.threads_online` | every CPU the kernel has online |
+| `cpu.performance_cores`, `cpu.efficiency_cores` | the logical CPUs of each kind among `threads`, only on a machine with both kinds: on Linux the allowed CPUs in `/sys/devices/cpu_core/cpus` and `cpu_atom/cpus`, on macOS each CPU's `cluster-type` in the IORegistry, used when the counts match `hw.perflevel0` and `hw.perflevel1` `logicalcpu` |
+| `cpu.performance_busy`, `cpu.efficiency_busy` | the busy share (0 to 1) of each kind's CPUs over the last second, only where the kinds are known |
 | `cpu.busy` | the busy share (0 to 1) of the `threads` CPUs over the last second, from `/proc/stat`; iowait counts as idle |
 | `*.pressure` | `/proc/pressure/{cpu,memory,io}`: the share of time, in percent, that some (`some`) or all (`full`) runnable work waited, averaged over 10 and 60 seconds. A missing `full` line is 0. macOS has no stall figures: there CPU `some_avg10` and `some_avg60` are a stand-in from the 1 and 5 minute loads, `100 * (load - capacity) / load` (0 at or under `cpu.capacity`), the share of runnable work with no CPU; it lags a burst and counts runnable threads. CPU `full` and IO are 0, and memory is the kernel's level (0, 10 or 50) |
 | `memory.*_mib` | `/proc/meminfo`: `MemTotal`, `MemAvailable` (what can be handed out without swapping), `SwapTotal`, `SwapFree` |
@@ -455,7 +460,8 @@ mem 11.1 of 31.3 GiB used, 64% available, pressure 0.09   io some 1.04 full 0.53
 q quit   j/k select   enter page the log   c cancel   ? keys
 ```
 
-- **The strip** on top: CPU busy and the threads jobs may use, CPU pressure, the load average;
+- **The strip** on top: CPU busy and the threads jobs may use (and on a machine with both core
+  kinds each kind's busy share, `P 60% E 20%`), CPU pressure, the load average;
   memory used of total and the share available, memory pressure, and IO pressure (`some` and
   `full`). All pressures are `some avg10` unless named, in percent. It refreshes once a second.
 - **The job list** on the left: the running jobs, then the waiting ones in queue order (place in

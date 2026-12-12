@@ -527,9 +527,17 @@ pub fn strip(status: &Status) -> [String; 2] {
     } else {
         m.memory.available_mib as f64 / m.memory.total_mib as f64 * 100.0
     };
+    let kinds = match (m.cpu.performance_busy, m.cpu.efficiency_busy) {
+        (Some(p), Some(e))
+            if m.cpu.performance_cores.is_some() && m.cpu.efficiency_cores.is_some() =>
+        {
+            format!(", P {:.0}% E {:.0}%", p * 100.0, e * 100.0)
+        }
+        _ => String::new(),
+    };
     [
         format!(
-            "cpu {:.0}% busy on {} threads, pressure {:.2}   load {:.2} {:.2} {:.2}",
+            "cpu {:.0}% busy on {} threads{kinds}, pressure {:.2}   load {:.2} {:.2} {:.2}",
             m.cpu.busy * 100.0,
             m.cpu.threads,
             m.cpu.pressure.some_avg10,

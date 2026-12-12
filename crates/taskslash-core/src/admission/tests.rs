@@ -16,6 +16,8 @@ pub(crate) fn machine() -> MachineSnapshot {
             capacity: 10.0,
             performance_cores: None,
             efficiency_cores: None,
+            performance_busy: None,
+            efficiency_busy: None,
         },
         memory: Memory {
             total_mib: 65536,
@@ -419,4 +421,23 @@ fn efficiency_cores_count_for_half_a_thread() {
     m.cpu.capacity = 8.0;
     let outside = unmanaged(&m, &Use::default());
     assert_eq!(check(&m, &outside, &[], &test, &limits), Decision::Start);
+}
+
+#[test]
+fn efficiency_only_load_counts_at_the_weight_not_the_even_mix() {
+    // 4P+4E, capacity 6, budget 5.1: every efficiency core busy, no performance core.
+    let (mut m, even) = apple(0.5);
+    assert!((even.cpu - 3.0).abs() < 1e-9, "{even:?}");
+    m.cpu.performance_busy = Some(0.0);
+    m.cpu.efficiency_busy = Some(1.0);
+    let weighed = unmanaged(&m, &Use::default());
+    assert!((weighed.cpu - 2.0).abs() < 1e-9, "{weighed:?}");
+    let job = demand(2.5);
+    let limits = Limits::default();
+    assert_eq!(check(&m, &weighed, &[], &job, &limits), Decision::Start);
+    let (m_even, _) = apple(0.5);
+    assert_eq!(
+        resource_of(&check(&m_even, &even, &[], &job, &limits)).0,
+        Resource::Cpu
+    );
 }

@@ -55,11 +55,16 @@ pub struct Cpu {
     /// The work the CPUs can do, in performance threads: what admission budgets against.
     /// `threads` where every core is alike; see [`capacity`].
     pub capacity: f64,
-    /// The performance and efficiency cores, on a machine that has both kinds.
+    /// The logical CPUs of each kind among `threads`, on a machine that has both kinds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub performance_cores: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub efficiency_cores: Option<usize>,
+    /// The busy share of each kind's CPUs since the last sample, on a machine that has both kinds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub performance_busy: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub efficiency_busy: Option<f64>,
 }
 
 /// How a snapshot is read: one written before `capacity` existed reads as `threads`.
@@ -72,6 +77,8 @@ struct CpuFields {
     capacity: Option<f64>,
     performance_cores: Option<usize>,
     efficiency_cores: Option<usize>,
+    performance_busy: Option<f64>,
+    efficiency_busy: Option<f64>,
 }
 
 impl From<CpuFields> for Cpu {
@@ -86,6 +93,8 @@ impl From<CpuFields> for Cpu {
                 .unwrap_or_else(|| capacity(f.threads, f.performance_cores, f.efficiency_cores)),
             performance_cores: f.performance_cores,
             efficiency_cores: f.efficiency_cores,
+            performance_busy: f.performance_busy,
+            efficiency_busy: f.efficiency_busy,
         }
     }
 }
@@ -98,6 +107,81 @@ pub fn capacity(threads: usize, performance: Option<usize>, efficiency: Option<u
         (Some(p), Some(e)) => p as f64 + EFFICIENCY_WEIGHT * e as f64,
         _ => threads as f64,
     }
+}
+
+/// Which CPUs are performance cores and which efficiency cores.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct CoreKinds {
+    pub(crate) performance: Vec<usize>,
+    pub(crate) efficiency: Vec<usize>,
+}
+
+impl CoreKinds {
+    /// The kinds among `allowed`; `None` when either kind has no allowed CPU, a one-kind machine.
+    #[must_use]
+    pub(crate) fn among(&self, allowed: &[usize]) -> Option<Self> {
+        let keep = |cpus: &[usize]| -> Vec<usize> {
+            cpus.iter()
+                .copied()
+                .filter(|c| allowed.contains(c))
+                .collect()
+        };
+        let (performance, efficiency) = (keep(&self.performance), keep(&self.efficiency));
+        (!performance.is_empty() && !efficiency.is_empty()).then_some(Self {
+            performance,
+            efficiency,
+        })
+    }
+}
+
+/// The per-kind part of a [`Cpu`]: each kind's count and busy share, all `None` on a one-kind
+/// machine.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) struct KindShares {
+    pub(crate) performance_cores: Option<usize>,
+    pub(crate) efficiency_cores: Option<usize>,
+    pub(crate) performance_busy: Option<f64>,
+    pub(crate) efficiency_busy: Option<f64>,
+}
+
+impl KindShares {
+    /// The counts of `kinds` and the busy share `busy` gives for each kind's CPUs.
+    pub(crate) fn of(kinds: Option<&CoreKinds>, busy: impl Fn(&[usize]) -> f64) -> Self {
+        kinds.map_or_else(Self::default, |k| Self {
+            performance_cores: Some(k.performance.len()),
+            efficiency_cores: Some(k.efficiency.len()),
+            performance_busy: Some(round(busy(&k.performance), 3)),
+            efficiency_busy: Some(round(busy(&k.efficiency), 3)),
+        })
+    }
+}
+
+/// The kinds of a Linux hybrid CPU, from `<sysfs>/devices/cpu_core/cpus` (performance) and
+/// `<sysfs>/devices/cpu_atom/cpus` (efficiency). `None` when either is missing or empty.
+fn hybrid_kinds(sysfs: &Path) -> Option<CoreKinds> {
+    let list = |name: &str| {
+        let text = fs::read_to_string(sysfs.join("devices").join(name).join("cpus")).ok()?;
+        let cpus = procfs::cpu_list(text.trim());
+        (!cpus.is_empty()).then_some(cpus)
+    };
+    Some(CoreKinds {
+        performance: list("cpu_core")?,
+        efficiency: list("cpu_atom")?,
+    })
+}
+
+/// Each kind's count and busy share on Linux: `kinds` among the `allowed` CPUs, busy between two
+/// `/proc/stat` readings (0 with no earlier reading).
+fn linux_kind_shares(
+    kinds: Option<&CoreKinds>,
+    allowed: &[usize],
+    before: Option<&[CpuTimes]>,
+    after: &[CpuTimes],
+) -> KindShares {
+    let kinds = kinds.and_then(|k| k.among(allowed));
+    KindShares::of(kinds.as_ref(), |cpus| {
+        before.map_or(0.0, |before| procfs::busy_share(before, after, cpus))
+    })
 }
 
 /// A CPU pressure stand-in from a load average, for a machine with no pressure stall figures
@@ -149,6 +233,7 @@ pub struct Mount {
 #[derive(Debug)]
 pub struct ProcSampler {
     allowed: Vec<usize>,
+    kinds: Option<CoreKinds>,
     disks: Vec<String>,
     mount_paths: Vec<PathBuf>,
     previous: Option<(Instant, Vec<CpuTimes>, Vec<DiskCounters>)>,
@@ -176,6 +261,7 @@ impl ProcSampler {
             .chain([PathBuf::from("/tmp")]);
         Self {
             allowed,
+            kinds: hybrid_kinds(Path::new("/sys")),
             disks,
             mount_paths: one_per_device(wanted),
             previous: None,
@@ -218,6 +304,12 @@ impl MachineSampler for ProcSampler {
             self.mounts = self.mount_paths.iter().filter_map(|p| statvfs(p)).collect();
             self.mounts_read = Some(now);
         }
+        let kinds = linux_kind_shares(
+            self.kinds.as_ref(),
+            &allowed,
+            self.previous.as_ref().map(|(_, t, _)| t.as_slice()),
+            &times,
+        );
         let memory = procfs::meminfo(&read("/proc/meminfo"));
         let pressure = |name: &str| procfs::pressure(&read(&format!("/proc/pressure/{name}")));
         let snapshot = MachineSnapshot {
@@ -227,9 +319,15 @@ impl MachineSampler for ProcSampler {
                 threads_online: times.len(),
                 busy: round(busy, 3),
                 pressure: pressure("cpu"),
-                capacity: allowed.len() as f64,
-                performance_cores: None,
-                efficiency_cores: None,
+                capacity: capacity(
+                    allowed.len(),
+                    kinds.performance_cores,
+                    kinds.efficiency_cores,
+                ),
+                performance_cores: kinds.performance_cores,
+                efficiency_cores: kinds.efficiency_cores,
+                performance_busy: kinds.performance_busy,
+                efficiency_busy: kinds.efficiency_busy,
             },
             memory: Memory {
                 total_mib: memory.total_mib,
@@ -345,9 +443,87 @@ mod tests {
         let cpu: Cpu = serde_json::from_str(old).unwrap();
         assert_eq!(cpu.capacity, 10.0);
         assert_eq!(cpu.performance_cores, None);
+        assert_eq!(cpu.performance_busy, None);
         let json = serde_json::to_string(&cpu).unwrap();
         assert!(json.contains(r#""capacity":10.0"#), "{json}");
         assert!(!json.contains("performance_cores"), "{json}");
+        assert!(!json.contains("performance_busy"), "{json}");
+    }
+
+    /// Fake `/proc/stat` ticks: each CPU's (busy, total) jiffies.
+    fn times(ticks: &[(usize, u64, u64)]) -> Vec<CpuTimes> {
+        ticks
+            .iter()
+            .map(|&(cpu, busy, total)| CpuTimes {
+                cpu,
+                idle: total - busy,
+                total,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_linux_hybrid_cpu_counts_each_kind_and_its_busy_share() {
+        let root = std::env::temp_dir().join(format!("taskslash-sysfs-{}", std::process::id()));
+        for (name, cpus) in [("cpu_core", "0-7\n"), ("cpu_atom", "8-15\n")] {
+            let dir = root.join("devices").join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("cpus"), cpus).unwrap();
+        }
+        let kinds = hybrid_kinds(&root).unwrap();
+        assert_eq!(kinds.performance, (0..8).collect::<Vec<_>>());
+        assert_eq!(kinds.efficiency, (8..16).collect::<Vec<_>>());
+        fs::remove_dir_all(&root).unwrap();
+
+        let allowed: Vec<usize> = (0..16).collect();
+        let before = times(&(0..16).map(|cpu| (cpu, 0, 0)).collect::<Vec<_>>());
+        // Performance CPUs 60 of 100 busy, efficiency CPUs 20 of 100.
+        let after = times(
+            &(0..16)
+                .map(|cpu| (cpu, if cpu < 8 { 60 } else { 20 }, 100))
+                .collect::<Vec<_>>(),
+        );
+        let shares = linux_kind_shares(Some(&kinds), &allowed, Some(&before), &after);
+        assert_eq!(
+            shares,
+            KindShares {
+                performance_cores: Some(8),
+                efficiency_cores: Some(8),
+                performance_busy: Some(0.6),
+                efficiency_busy: Some(0.2),
+            }
+        );
+        assert_eq!(
+            capacity(16, shares.performance_cores, shares.efficiency_cores),
+            12.0
+        );
+        // No earlier reading: the counts, and no busy time yet.
+        let first = linux_kind_shares(Some(&kinds), &allowed, None, &after);
+        assert_eq!(first.performance_busy, Some(0.0));
+        assert_eq!(first.efficiency_cores, Some(8));
+        // Only some CPUs allowed: the counts are the allowed CPUs of each kind.
+        let some = linux_kind_shares(Some(&kinds), &[0, 1, 8], Some(&before), &after);
+        assert_eq!(
+            (some.performance_cores, some.efficiency_cores),
+            (Some(2), Some(1))
+        );
+    }
+
+    #[test]
+    fn a_one_kind_linux_machine_has_no_kind_shares() {
+        let root = std::env::temp_dir().join(format!("taskslash-sysfs1-{}", std::process::id()));
+        let dir = root.join("devices").join("cpu_core");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("cpus"), "0-7\n").unwrap();
+        assert_eq!(hybrid_kinds(&root), None);
+        fs::remove_dir_all(&root).unwrap();
+        let kinds = CoreKinds {
+            performance: vec![0, 1],
+            efficiency: vec![2, 3],
+        };
+        let after = times(&[(0, 1, 2), (1, 1, 2)]);
+        let shares = linux_kind_shares(Some(&kinds), &[0, 1], None, &after);
+        assert_eq!(shares, KindShares::default());
     }
 
     #[test]

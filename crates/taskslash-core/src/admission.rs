@@ -3,7 +3,7 @@
 //! The order jobs are asked in, and the starvation guard, are `order`'s.
 
 use crate::Error;
-use crate::sampler::MachineSnapshot;
+use crate::sampler::{Cpu, EFFICIENCY_WEIGHT, MachineSnapshot};
 use serde::{Deserialize, Serialize};
 
 /// An amount of each resource: CPU in threads, memory in MiB, disk writes in MiB/s.
@@ -283,9 +283,7 @@ fn committed(running: &[Running]) -> Use {
 /// floored at 0.
 pub fn unmanaged(machine: &MachineSnapshot, managed: &Use) -> Use {
     let shown = Use {
-        // A first cut: busy is a share of every CPU, so this takes the busy CPUs as an even mix of
-        // the core kinds. Work on the efficiency cores alone counts for more than it is.
-        cpu: machine.cpu.busy * machine.cpu.capacity,
+        cpu: machine_cpu(&machine.cpu),
         mem_mib: machine
             .memory
             .total_mib
@@ -296,6 +294,23 @@ pub fn unmanaged(machine: &MachineSnapshot, managed: &Use) -> Use {
         cpu: (shown.cpu - managed.cpu).max(0.0),
         mem_mib: (shown.mem_mib - managed.mem_mib).max(0.0),
         write_mib_s: (shown.write_mib_s - managed.write_mib_s).max(0.0),
+    }
+}
+
+/// The CPU the machine shows in use, in performance threads: each kind at its own busy share,
+/// an efficiency core weighed at [`EFFICIENCY_WEIGHT`], where both kinds are known; else the busy
+/// share of the capacity.
+fn machine_cpu(cpu: &Cpu) -> f64 {
+    match (
+        cpu.performance_cores,
+        cpu.efficiency_cores,
+        cpu.performance_busy,
+        cpu.efficiency_busy,
+    ) {
+        (Some(p), Some(e), Some(p_busy), Some(e_busy)) => {
+            p_busy * p as f64 + EFFICIENCY_WEIGHT * e_busy * e as f64
+        }
+        _ => cpu.busy * cpu.capacity,
     }
 }
 
