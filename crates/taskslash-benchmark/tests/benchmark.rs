@@ -593,9 +593,10 @@ fn sigint_passes_the_signal_on_and_leaves_no_worktree() {
         .unwrap();
     assert!(kill.success());
     let out = child.wait_with_output().unwrap();
+    let elapsed = started.elapsed();
     assert!(
-        started.elapsed() < Duration::from_secs(10),
-        "the warm-up was not stopped"
+        elapsed < Duration::from_secs(10),
+        "the warm-up was not stopped: {elapsed:?}"
     );
     assert_eq!(out.status.code(), Some(130), "{}", stderr(&out));
     assert!(stderr(&out).contains("interrupted"), "{}", stderr(&out));
