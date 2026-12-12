@@ -38,7 +38,9 @@ run)
   if [ -z "$row" ] && [ -f "$d/default-$side" ]; then row=$(cat "$d/default-$side"); fi
   if [ -z "$row" ]; then row=$(cat "$d/default"); fi
   printf '{"id":%s,"key":"%s",%s}' "$n" "$key" "$row" > "$d/row-$key"
-  if [ -n "$FAKE_SLEEP" ]; then exec sleep "$FAKE_SLEEP"; fi
+  # Only builtins between the marker and the exec: a non-interactive sh that gets SIGINT while it
+  # waits on a child goes on once the child exits, so a signal sent before the marker can be lost.
+  if [ -n "$FAKE_SLEEP" ]; then : > "$d/sleeping"; exec sleep "$FAKE_SLEEP"; fi
   code=$(printf '%s' "$row" | sed -n 's/.*"exit_code":\([0-9]*\).*/\1/p')
   exit "${code:-0}"
   ;;
@@ -574,13 +576,10 @@ fn sigint_passes_the_signal_on_and_leaves_no_worktree() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    // The two builds have run and the first warm-up has started once the count reaches 3.
+    // The two builds have run and the first warm-up is in its sleep once the marker is there.
+    // The fake waits on children before it, so a signal sent earlier can be lost in that wait.
     let deadline = Instant::now() + Duration::from_secs(20);
-    while fs::read_to_string(fake.dir.join("count"))
-        .unwrap_or_default()
-        .trim()
-        != "3"
-    {
+    while !fake.dir.join("sleeping").exists() {
         assert!(Instant::now() < deadline, "the warm-up never started");
         thread::sleep(Duration::from_millis(20));
     }
