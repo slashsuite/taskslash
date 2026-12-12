@@ -23,8 +23,8 @@
 //! later flush as unmanaged. Linux has the same mismatch.
 
 use super::{
-    Cpu, Disk, Io, MIB, MOUNTS_EVERY, MachineSampler, MachineSnapshot, Memory, Mount, capacity,
-    load_pressure, one_per_device, round, statvfs,
+    CoreKinds, Cpu, Disk, Io, KindShares, MIB, MOUNTS_EVERY, MachineSampler, MachineSnapshot,
+    Memory, Mount, capacity, load_pressure, one_per_device, round, statvfs,
 };
 use crate::procfs::{self, Pressure};
 use std::ffi::CStr;
@@ -35,8 +35,8 @@ use std::time::{Instant, SystemTime};
 #[derive(Debug)]
 pub struct MacSampler {
     threads: usize,
-    performance: Option<usize>,
-    efficiency: Option<usize>,
+    /// Which logical CPUs are performance and which efficiency cores, on a chip with both.
+    kinds: Option<CoreKinds>,
     total_mib: u64,
     mount_paths: Vec<PathBuf>,
     /// Each CPU's busy and total ticks at the last sample.
@@ -53,14 +53,18 @@ impl MacSampler {
     #[must_use]
     pub fn new() -> Self {
         let count = |name: &CStr| sysctl::<i32>(name).and_then(|n| usize::try_from(n).ok());
-        // `hw.perflevel0` is the fastest kind; a chip with one kind has `hw.nperflevels` 1.
-        let (performance, efficiency) = if count(c"hw.nperflevels").is_some_and(|n| n >= 2) {
-            (
-                count(c"hw.perflevel0.physicalcpu"),
-                count(c"hw.perflevel1.physicalcpu"),
-            )
+        // `hw.perflevel0` is the fastest kind; a chip with one kind has `hw.nperflevels` 1. Which
+        // CPU is which kind comes from the device tree, checked against these counts.
+        let kinds = if count(c"hw.nperflevels").is_some_and(|n| n >= 2) {
+            match (
+                count(c"hw.perflevel0.logicalcpu"),
+                count(c"hw.perflevel1.logicalcpu"),
+            ) {
+                (Some(p), Some(e)) => kinds_of(&iokit::cpu_clusters(), p, e),
+                _ => None,
+            }
         } else {
-            (None, None)
+            None
         };
         let wanted = ["HOME", "TMPDIR"]
             .iter()
@@ -69,8 +73,7 @@ impl MacSampler {
             .chain([PathBuf::from("/tmp")]);
         Self {
             threads: count(c"hw.logicalcpu").unwrap_or(1),
-            performance,
-            efficiency,
+            kinds,
             total_mib: sysctl::<u64>(c"hw.memsize").unwrap_or(0) >> 20,
             mount_paths: one_per_device(wanted),
             previous: None,
@@ -91,10 +94,14 @@ impl MachineSampler for MacSampler {
     fn sample(&mut self) -> MachineSnapshot {
         let now = Instant::now();
         let ticks = cpu_ticks();
-        let busy = match (&self.previous, &ticks) {
-            (Some(before), Some(after)) => busy_share(before, after),
+        let share = |cpus: &dyn Fn(usize) -> bool| match (&self.previous, &ticks) {
+            (Some(before), Some(after)) => busy_share(before, after, cpus),
             _ => 0.0,
         };
+        let busy = share(&|_| true);
+        let kinds = KindShares::of(self.kinds.as_ref(), |cpus| {
+            share(&|cpu| cpus.contains(&cpu))
+        });
         if ticks.is_some() {
             self.previous = ticks;
         }
@@ -116,7 +123,11 @@ impl MachineSampler for MacSampler {
         let (swap_total_mib, swap_free_mib) = sysctl::<libc::xsw_usage>(c"vm.swapusage")
             .map_or((0, 0), |s| (s.xsu_total >> 20, s.xsu_avail >> 20));
         let load = load();
-        let capacity = capacity(self.threads, self.performance, self.efficiency);
+        let capacity = capacity(
+            self.threads,
+            kinds.performance_cores,
+            kinds.efficiency_cores,
+        );
         MachineSnapshot {
             sampled_at: procfs::rfc3339(SystemTime::now()),
             cpu: Cpu {
@@ -129,8 +140,10 @@ impl MachineSampler for MacSampler {
                     ..Pressure::default()
                 },
                 capacity,
-                performance_cores: self.performance,
-                efficiency_cores: self.efficiency,
+                performance_cores: kinds.performance_cores,
+                efficiency_cores: kinds.efficiency_cores,
+                performance_busy: kinds.performance_busy,
+                efficiency_busy: kinds.efficiency_busy,
             },
             memory: Memory {
                 total_mib: self.total_mib,
@@ -195,9 +208,41 @@ fn disk_rates(before: &[DiskCounters], after: &[DiskCounters], secs: f64) -> Vec
         .collect()
 }
 
-/// The busy share of every CPU between two readings of (busy, total) ticks.
-fn busy_share(before: &[(u64, u64)], after: &[(u64, u64)]) -> f64 {
-    let (busy, total) = before.iter().zip(after).fold((0, 0), |(b, t), (old, new)| {
+/// Which logical CPUs are performance cores and which efficiency cores, from each CPU's
+/// `logical-cpu-id` and `cluster-type` (`P` or `E`). `None` unless the kinds count exactly
+/// `performance` and `efficiency` CPUs, each named once.
+fn kinds_of(clusters: &[(usize, u8)], performance: usize, efficiency: usize) -> Option<CoreKinds> {
+    let pick = |kind: u8| -> Vec<usize> {
+        let mut cpus: Vec<usize> = clusters
+            .iter()
+            .filter(|(_, k)| *k == kind)
+            .map(|(cpu, _)| *cpu)
+            .collect();
+        cpus.sort_unstable();
+        cpus.dedup();
+        cpus
+    };
+    let kinds = CoreKinds {
+        performance: pick(b'P'),
+        efficiency: pick(b'E'),
+    };
+    (kinds.performance.len() == performance
+        && kinds.efficiency.len() == efficiency
+        && performance + efficiency == clusters.len()
+        && performance > 0
+        && efficiency > 0)
+        .then_some(kinds)
+}
+
+/// The busy share of the CPUs `cpus` keeps between two readings of (busy, total) ticks, each
+/// indexed by logical CPU.
+fn busy_share(before: &[(u64, u64)], after: &[(u64, u64)], cpus: &dyn Fn(usize) -> bool) -> f64 {
+    let pairs = before
+        .iter()
+        .zip(after)
+        .enumerate()
+        .filter(|(cpu, _)| cpus(*cpu));
+    let (busy, total) = pairs.fold((0, 0), |(b, t), (_, (old, new))| {
         (
             b + new.0.saturating_sub(old.0),
             t + new.1.saturating_sub(old.1),
@@ -356,6 +401,12 @@ mod iokit {
             plane: *const c_char,
             child: *mut IoObject,
         ) -> i32;
+        fn IORegistryEntryFromPath(main: u32, path: *const c_char) -> IoObject;
+        fn IORegistryEntryGetChildIterator(
+            entry: IoObject,
+            plane: *const c_char,
+            iter: *mut IoObject,
+        ) -> i32;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -370,6 +421,9 @@ mod iokit {
         fn CFDictionaryGetTypeID() -> usize;
         fn CFStringGetTypeID() -> usize;
         fn CFNumberGetTypeID() -> usize;
+        fn CFDataGetTypeID() -> usize;
+        fn CFDataGetLength(data: CfRef) -> isize;
+        fn CFDataGetBytePtr(data: CfRef) -> *const u8;
         fn CFRelease(object: CfRef);
     }
 
@@ -520,6 +574,68 @@ mod iokit {
         })
     }
 
+    /// The bytes of the data property `key` of `entry`.
+    fn data(entry: IoObject, key: &CStr) -> Option<Vec<u8>> {
+        let value = property(entry, key)?;
+        // SAFETY: called with a live object.
+        if !is(value.0, unsafe { CFDataGetTypeID() }) {
+            return None;
+        }
+        // SAFETY: `value` is live data; its bytes are copied out before it is released.
+        unsafe {
+            let len = usize::try_from(CFDataGetLength(value.0)).ok()?;
+            let ptr = CFDataGetBytePtr(value.0);
+            (!ptr.is_null()).then(|| std::slice::from_raw_parts(ptr, len).to_vec())
+        }
+    }
+
+    /// A CPU's `logical-cpu-id`: a number on Apple silicon, read as 4 bytes of data otherwise.
+    fn cpu_id(entry: IoObject) -> Option<u32> {
+        let value = property(entry, c"logical-cpu-id")?;
+        // SAFETY: called with a live object.
+        if is(value.0, unsafe { CFNumberGetTypeID() }) {
+            let mut n: i64 = 0;
+            // SAFETY: `value` is a live number and `n` has room for the 64 bit integer asked for.
+            let ok = unsafe { CFNumberGetValue(value.0, CF_NUMBER_SINT64, (&raw mut n).cast()) };
+            return (ok != 0).then(|| u32::try_from(n).ok()).flatten();
+        }
+        let bytes = data(entry, c"logical-cpu-id")?;
+        Some(u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?))
+    }
+
+    /// Each CPU's `logical-cpu-id` and the first byte of its `cluster-type` (`P` or `E`), from the
+    /// device tree's `cpus` node; empty when it cannot be read.
+    pub(super) fn cpu_clusters() -> Vec<(usize, u8)> {
+        const TREE: &CStr = c"IODeviceTree";
+        // SAFETY: the path is a valid C string; 0 is the default main port.
+        let cpus = unsafe { IORegistryEntryFromPath(0, c"IODeviceTree:/cpus".as_ptr()) };
+        if cpus == 0 {
+            return Vec::new();
+        }
+        let cpus = Object(cpus);
+        let mut iter: IoObject = 0;
+        // SAFETY: `cpus` is live and `iter` a valid out-pointer.
+        if unsafe { IORegistryEntryGetChildIterator(cpus.0, TREE.as_ptr(), &raw mut iter) } != 0 {
+            return Vec::new();
+        }
+        let iter = Object(iter);
+        let mut out = Vec::new();
+        loop {
+            // SAFETY: `iter` is a live iterator; each object it gives is ours to release.
+            let next = unsafe { IOIteratorNext(iter.0) };
+            if next == 0 {
+                break;
+            }
+            let cpu = Object(next);
+            let id = cpu_id(cpu.0);
+            let kind = data(cpu.0, c"cluster-type").and_then(|b| b.first().copied());
+            if let (Some(id), Some(kind)) = (id, kind) {
+                out.extend(usize::try_from(id).ok().map(|id| (id, kind)));
+            }
+        }
+        out
+    }
+
     /// Every physical disk's counters, sorted by name; empty when IOKit cannot be read.
     pub(super) fn disk_counters() -> Vec<DiskCounters> {
         let mut iter: IoObject = 0;
@@ -645,8 +761,49 @@ mod tests {
 
     #[test]
     fn busy_is_the_busy_ticks_over_all_of_them() {
-        assert_eq!(busy_share(&[(0, 0), (0, 0)], &[(30, 100), (10, 100)]), 0.2);
-        assert_eq!(busy_share(&[(5, 5)], &[(5, 5)]), 0.0);
+        let all = |_| true;
+        assert_eq!(
+            busy_share(&[(0, 0), (0, 0)], &[(30, 100), (10, 100)], &all),
+            0.2
+        );
+        assert_eq!(busy_share(&[(5, 5)], &[(5, 5)], &all), 0.0);
+        assert_eq!(
+            busy_share(&[(0, 0), (0, 0)], &[(30, 100), (10, 100)], &|cpu| cpu == 1),
+            0.1
+        );
+    }
+
+    #[test]
+    fn the_kinds_come_from_the_cluster_types_in_any_order() {
+        // The M5 order: cpu0 to cpu5 efficiency, cpu6 to cpu9 performance, listed out of order.
+        let clusters: Vec<(usize, u8)> = [7, 0, 9, 1, 2, 6, 3, 4, 8, 5]
+            .into_iter()
+            .map(|cpu| (cpu, if cpu < 6 { b'E' } else { b'P' }))
+            .collect();
+        let kinds = kinds_of(&clusters, 4, 6).unwrap();
+        assert_eq!(kinds.performance, [6, 7, 8, 9]);
+        assert_eq!(kinds.efficiency, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(kinds_of(&clusters, 6, 4), None);
+        assert_eq!(kinds_of(&[], 4, 6), None);
+        assert_eq!(kinds_of(&[(0, b'P'), (1, b'P')], 2, 0), None);
+    }
+
+    #[test]
+    fn this_macs_kinds_match_its_perflevel_counts() {
+        let mut sampler = MacSampler::new();
+        let s = sampler.sample();
+        if let Some(kinds) = &sampler.kinds {
+            assert_eq!(
+                kinds.performance.len() + kinds.efficiency.len(),
+                s.cpu.threads
+            );
+            assert!(
+                s.cpu.performance_busy.is_some() && s.cpu.efficiency_busy.is_some(),
+                "{s:?}"
+            );
+        } else {
+            assert_eq!(s.cpu.capacity, s.cpu.threads as f64, "{s:?}");
+        }
     }
 
     #[test]
