@@ -88,7 +88,10 @@ fn the_help_lists_commands_by_use_then_examples_and_every_setting() {
 fn the_daemon_help_says_where_it_normally_runs() {
     let help = String::from_utf8(run(&["daemon", "--help"]).stdout).unwrap();
     assert!(help.contains("systemctl --user status taskslash"), "{help}");
-    assert!(help.contains("launchctl print gui/$(id -u)/taskslash"), "{help}");
+    assert!(
+        help.contains("launchctl print gui/$(id -u)/taskslash"),
+        "{help}"
+    );
 }
 
 #[test]

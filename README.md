@@ -702,7 +702,7 @@ It does not cover:
 compares commands, commits or a ToggleSlash flag's variations on wall time, runs each one through
 `taskslash run` so the daemon measures it, and counts only the runs taken while the machine was
 calm. It reaches TaskSlash only through `$TASKSLASH_BIN` (`run` and `history --json`), so it needs
-the daemon and a systemd user session: an unmeasured run stops it.
+the daemon and, on Linux, a systemd user session: an unmeasured run stops it.
 
 ```bash
 cargo install --locked --path crates/taskslash-benchmark      # puts taskslash-benchmark on PATH
