@@ -347,9 +347,7 @@ fn next_signal(wanted: libc::sigset_t, tick: bool) -> (libc::c_int, bool) {
 /// lowest pending one as Linux does, so [`settle_signal`] still comes after the signals sent before
 /// it. A SIGTSTP is the client's own while [`OWN_STOPS`] counts one.
 #[cfg(target_os = "macos")]
-fn next_signal(mut wanted: libc::sigset_t, tick: bool) -> (libc::c_int, bool) {
-    // SAFETY: adds a signal to a local, initialised set.
-    unsafe { libc::sigaddset(&raw mut wanted, TICK) };
+fn next_signal(wanted: libc::sigset_t, tick: bool) -> (libc::c_int, bool) {
     let armed = tick.then(|| {
         let n = TICKS.fetch_add(1, Ordering::AcqRel) + 1;
         // SAFETY: only reads this thread's id.
@@ -357,7 +355,8 @@ fn next_signal(mut wanted: libc::sigset_t, tick: bool) -> (libc::c_int, bool) {
         thread::spawn(move || {
             thread::sleep(DRAIN);
             if TICKS.load(Ordering::Acquire) == n {
-                FIRED.store(n, Ordering::Release);
+                // A late one of an earlier wait must not put the number back.
+                FIRED.fetch_max(n, Ordering::AcqRel);
                 // SAFETY: the forwarder's thread lives until the process exits and holds TICK.
                 unsafe { libc::pthread_kill(forwarder, TICK) };
             }

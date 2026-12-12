@@ -195,14 +195,7 @@ impl Shell {
         // The job can print before the shell gives it the terminal; a Ctrl-Z then goes to the shell.
         let pid = fs::read_to_string(&file).unwrap().trim().to_owned();
         self.until("the sleep to have the terminal", |_| {
-            let out = Command::new("ps")
-                .args(["-o", "pgid=,tpgid=", "-p", &pid])
-                .output()
-                .unwrap();
-            let groups: Vec<_> = String::from_utf8_lossy(&out.stdout)
-                .split_whitespace()
-                .map(str::to_owned)
-                .collect();
+            let groups = ps(&pid, "pgid=,tpgid=");
             groups.len() == 2 && groups[0] == groups[1]
         });
         self.press("\x1a");

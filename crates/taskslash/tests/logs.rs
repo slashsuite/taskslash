@@ -173,9 +173,10 @@ fn stdout_and_stderr_reach_the_callers_streams_and_the_log() {
     }
 }
 
+type Flags = libc::tcflag_t;
+
 /// The settings of the terminal whose master is `fd` (read from the master: macOS revokes the
 /// slave once the session that owned it has ended) that a run must leave as it found them.
-type Flags = libc::tcflag_t;
 fn settings(fd: &OwnedFd) -> (Flags, Flags, Flags, Flags, Vec<u8>) {
     // SAFETY: tcgetattr writes one termios.
     let t = unsafe {
