@@ -13,7 +13,7 @@ mod common;
 
 const BIN: &str = env!("CARGO_BIN_EXE_taskslash");
 
-/// The daemon, killed on drop.
+/// A child, the daemon or a writer, killed on drop.
 struct Daemon(Child);
 
 impl Drop for Daemon {
@@ -192,16 +192,6 @@ fn a_run_is_measured_by_its_process_group() {
 /// Writes 1 MiB at a time, each synced to disk, rewinding every 64 MiB, until it is killed.
 const WRITER: &str = r#"open(my $f, "+>", $ENV{OUT}) or exit 9; my $mib = "x" x 1048576; while (1) { for (1 .. 64) { print $f $mib; $f->flush; $f->sync } seek($f, 0, 0) }"#;
 
-/// A child process, killed on drop.
-struct Killed(Child);
-
-impl Drop for Killed {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 #[test]
 fn the_disks_show_with_their_write_rate() {
     let dir = std::env::temp_dir().join(format!("tkmac-disk-{}", std::process::id()));
@@ -233,8 +223,14 @@ fn the_disks_show_with_their_write_rate() {
         .cloned()
         .unwrap_or_default();
     assert!(!disks.is_empty(), "no disk: {status}");
+    assert!(
+        disks
+            .iter()
+            .all(|d| d["name"].as_str().is_some_and(|n| n.starts_with("disk"))),
+        "not BSD names: {status}"
+    );
 
-    let writer = Killed(
+    let writer = Daemon(
         Command::new("perl")
             .args(["-MIO::Handle", "-e", WRITER])
             .env("OUT", dir.join("written"))

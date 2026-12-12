@@ -339,7 +339,7 @@ mod iokit {
         fn IOServiceGetMatchingServices(main: u32, matching: CfRef, iter: *mut IoObject) -> i32;
         fn IOIteratorNext(iter: IoObject) -> IoObject;
         fn IOObjectRelease(object: IoObject) -> i32;
-        fn IOObjectConformsTo(object: IoObject, class: *const c_char) -> u8;
+        fn IOObjectConformsTo(object: IoObject, class: *const c_char) -> i32;
         fn IORegistryEntryCreateCFProperty(
             entry: IoObject,
             key: CfRef,
@@ -632,16 +632,6 @@ mod tests {
                     write_mib_s: 0.0
                 },
             ]
-        );
-    }
-
-    #[test]
-    fn this_mac_lists_its_disks_by_bsd_name() {
-        let disks = iokit::disk_counters();
-        assert!(!disks.is_empty(), "no disk read");
-        assert!(
-            disks.iter().all(|d| d.name.starts_with("disk")),
-            "{disks:?}"
         );
     }
 
