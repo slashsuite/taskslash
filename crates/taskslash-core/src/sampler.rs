@@ -212,7 +212,6 @@ pub(crate) fn linux_allowed() -> Vec<usize> {
 
 /// The online CPUs (those in `times`) that `allowed` names; every online CPU when it is empty.
 /// The allowed list can name CPUs that are possible but not online; only online ones count.
-#[cfg(target_os = "linux")]
 fn online_allowed(times: &[CpuTimes], allowed: &[usize]) -> Vec<usize> {
     times
         .iter()
