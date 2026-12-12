@@ -83,29 +83,6 @@ enum Commands {
     ///
     /// Exits 1 when no daemon is running, 2 when stdout is not a terminal.
     Top,
-    /// Show what one efficiency core counts for against one performance core; measure it with
-    /// --measure.
-    ///
-    /// On a machine with both kinds of core, admission counts an efficiency core as this share of
-    /// a performance core. With no flag, it prints each kind's count and the weight from cores.json
-    /// (beside the database) when its chip and core counts match this machine, else the default
-    /// 0.5 and why; no daemon is needed. When a daemon answers with another weight, it says to
-    /// restart it.
-    ///
-    /// --measure runs a fixed integer loop on one thread for 1 s of its CPU time on each kind
-    /// (pinned with CPU affinity on Linux, with QoS on macOS), 3 rounds, and stores the ratio of
-    /// the median rates in cores.json. The daemon reads it at its next start. It refuses, exits 1
-    /// and stores nothing when the machine was over 15% busy in the second before, a macOS run kept
-    /// off its kind 3 times, or the weight is outside 0.1 to 1.0. A one-kind machine needs no
-    /// weight: it says so and exits 0.
-    Cores {
-        /// Measure this machine and store the weight.
-        #[arg(long)]
-        measure: bool,
-        /// Print the answer as one line of JSON.
-        #[arg(long)]
-        json: bool,
-    },
     /// Show what the machine and the running jobs are doing, from the daemon's latest readings.
     ///
     /// The machine is sampled once a second (free space on the watched mounts every 30 s). A job
@@ -349,6 +326,29 @@ enum Commands {
     /// run.
     Plugins {
         /// Print one array of `{"name", "path", "shadowed", "builtin"}`.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show what one efficiency core counts for against one performance core; measure it with
+    /// --measure.
+    ///
+    /// On a machine with both kinds of core, admission counts an efficiency core as this share of
+    /// a performance core. With no flag, it prints each kind's count and the weight from cores.json
+    /// (beside the database) when its chip and core counts match this machine, else the default
+    /// 0.5 and why; no daemon is needed. When a daemon answers with another weight, it says to
+    /// restart it.
+    ///
+    /// --measure runs a fixed integer loop on one thread for 1 s of its CPU time on each kind
+    /// (pinned with CPU affinity on Linux, with QoS on macOS), 3 rounds, and stores the ratio of
+    /// the median rates in cores.json. The daemon reads it at its next start. It refuses, exits 1
+    /// and stores nothing when the machine was over 15% busy in the second before, a macOS run kept
+    /// off its kind 3 times, or the weight is outside 0.1 to 1.0. A one-kind machine needs no
+    /// weight: it says so and exits 0.
+    Cores {
+        /// Measure this machine and store the weight.
+        #[arg(long)]
+        measure: bool,
+        /// Print the answer as one line of JSON.
         #[arg(long)]
         json: bool,
     },
