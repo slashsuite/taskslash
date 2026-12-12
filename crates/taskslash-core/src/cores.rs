@@ -34,6 +34,9 @@ const MAX_BUSY: f64 = 0.15;
 const OWN_KIND: f64 = 0.8;
 /// Loop steps in one batch.
 const BATCH: u32 = 100_000;
+/// Fewer busy ticks than this past other work (half a run at 100 Hz) mean the run was not seen.
+#[cfg(any(target_os = "macos", test))]
+const MIN_TICKS: f64 = 50.0;
 
 /// What `cores.json` holds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -274,22 +277,29 @@ pub fn weight_of(efficiency_rate: f64, performance_rate: f64) -> f64 {
     }
 }
 
-/// The share of the busy ticks added in a run that landed on the CPUs `own`; 0 with none added.
+/// The share of a run's busy ticks that fell on `own` CPUs. `base` to `before` is a quiet
+/// stretch just before the run; its busy ticks times `scale` (the run's length over the
+/// stretch's) are other work, taken off each CPU before the shares are counted. Under a run's
+/// worth of ticks left in all (`min`) reads as 0, so a run hidden by other work never passes.
 #[cfg(any(target_os = "macos", test))]
-fn own_share(before: &[(u64, u64)], after: &[(u64, u64)], own: &[usize]) -> f64 {
-    let (mut mine, mut all) = (0u64, 0u64);
-    for (cpu, (old, new)) in before.iter().zip(after).enumerate() {
-        let added = new.0.saturating_sub(old.0);
+#[expect(clippy::cast_precision_loss, reason = "tick counts are far below 2^52")]
+fn own_share(
+    base: &[(u64, u64)],
+    before: &[(u64, u64)],
+    after: &[(u64, u64)],
+    scale: f64,
+    own: &[usize],
+) -> f64 {
+    let (mut mine, mut all) = (0.0, 0.0);
+    for (cpu, ((b, old), new)) in base.iter().zip(before).zip(after).enumerate() {
+        let other = old.0.saturating_sub(b.0) as f64 * scale;
+        let added = (new.0.saturating_sub(old.0) as f64 - other).max(0.0);
         all += added;
         if own.contains(&cpu) {
             mine += added;
         }
     }
-    if all == 0 {
-        0.0
-    } else {
-        mine as f64 / all as f64
-    }
+    if all < MIN_TICKS { 0.0 } else { mine / all }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -368,44 +378,101 @@ fn run_on(kind: Kind, kinds: &CoreKinds) -> Result<f64, String> {
     .map_err(|_| format!("the {} run failed", kind.name()))?
 }
 
-/// One run on `kind`: the thread's QoS class keeps it on that kind (user interactive for the
-/// performance cores, background for the efficiency cores). The per-CPU ticks before and after
-/// prove where it ran: under 80% of the added busy ticks on its own kind is tried again, and
-/// refused after 3 tries.
+/// One run on `kind`. macOS has no pinning, so the thread's QoS class steers it: user interactive
+/// for the performance cores; for the efficiency cores, utility while user interactive helpers
+/// keep every performance core busy (a background thread alone runs on an idle performance core).
+/// The per-CPU ticks prove where it ran: the busy ticks of a quarter second just before, scaled
+/// to the run, are taken off as other work, and under 80% of what is left on its own kind is
+/// tried again, and refused after 3 tries.
 #[cfg(target_os = "macos")]
 fn run_on(kind: Kind, kinds: &CoreKinds) -> Result<f64, String> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+    const BASE: Duration = Duration::from_millis(250);
     let own = kind.cpus(kinds).to_vec();
+    let stop = Arc::new(AtomicBool::new(false));
+    let helpers: Vec<_> = if kind == Kind::Efficiency {
+        (0..kinds.performance.len())
+            .map(|_| {
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    // SAFETY: sets this thread's own QoS class; no pointers.
+                    unsafe {
+                        libc::pthread_set_qos_class_self_np(
+                            libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE,
+                            0,
+                        )
+                    };
+                    let mut x = 1u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        for _ in 0..10_000 {
+                            x ^= x << 13;
+                            x ^= x >> 7;
+                            x ^= x << 17;
+                        }
+                        std::hint::black_box(x);
+                    }
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let class = match kind {
+        Kind::Performance => libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE,
+        Kind::Efficiency => libc::qos_class_t::QOS_CLASS_UTILITY,
+    };
+    let mut outcome = Err(String::new());
     let mut last = 0.0;
     for _ in 0..TRIES {
         let own = own.clone();
-        let (rate, share) = std::thread::spawn(move || {
-            let class = match kind {
-                Kind::Performance => libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE,
-                Kind::Efficiency => libc::qos_class_t::QOS_CLASS_BACKGROUND,
-            };
+        let run = std::thread::spawn(move || {
             // SAFETY: sets this thread's own QoS class; no pointers.
             unsafe { libc::pthread_set_qos_class_self_np(class, 0) };
+            let base = crate::sampler::cpu_ticks();
+            std::thread::sleep(BASE);
             let before = crate::sampler::cpu_ticks();
+            let started = Instant::now();
             let rate = spin();
-            let share = match (before, crate::sampler::cpu_ticks()) {
-                (Some(before), Some(after)) => own_share(&before, &after, &own),
+            let scale = started.elapsed().as_secs_f64() / BASE.as_secs_f64();
+            let share = match (base, before, crate::sampler::cpu_ticks()) {
+                (Some(base), Some(before), Some(after)) => {
+                    own_share(&base, &before, &after, scale, &own)
+                }
                 _ => 0.0,
             };
             (rate, share)
         })
-        .join()
-        .map_err(|_| format!("the {} run failed", kind.name()))?;
-        if share >= OWN_KIND {
-            return Ok(rate);
+        .join();
+        match run {
+            Err(_) => {
+                outcome = Err(format!("the {} run failed", kind.name()));
+                break;
+            }
+            Ok((rate, share)) if share >= OWN_KIND => {
+                outcome = Ok(rate);
+                break;
+            }
+            Ok((_, share)) => last = share,
         }
-        last = share;
     }
-    Err(format!(
-        "the {} run kept off its own cores ({:.0}% of its ticks on them, under {:.0}%)",
-        kind.name(),
-        last * 100.0,
-        OWN_KIND * 100.0
-    ))
+    stop.store(true, Ordering::Relaxed);
+    for helper in helpers {
+        let _ = helper.join();
+    }
+    outcome.map_err(|e| {
+        if e.is_empty() {
+            format!(
+                "the {} run kept off its own cores ({:.0}% of its ticks on them, under {:.0}%)",
+                kind.name(),
+                last * 100.0,
+                OWN_KIND * 100.0
+            )
+        } else {
+            e
+        }
+    })
 }
 
 #[cfg(target_os = "linux")]

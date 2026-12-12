@@ -99,12 +99,25 @@ fn the_rates_are_batches_per_cpu_second_and_the_weight_their_ratio() {
 
 #[test]
 fn a_run_counts_the_share_of_its_ticks_on_its_own_kind() {
-    let before = [(0, 0), (0, 0), (0, 0), (0, 0)];
+    let zero = [(0, 0), (0, 0), (0, 0), (0, 0)];
     let after = [(90, 100), (10, 100), (0, 100), (0, 100)];
-    assert!((own_share(&before, &after, &[0, 1]) - 1.0).abs() < 1e-9);
-    assert!((own_share(&before, &after, &[0]) - 0.9).abs() < 1e-9);
-    assert!(own_share(&before, &after, &[2, 3]) < OWN_KIND);
-    assert_eq!(own_share(&before, &before, &[0]), 0.0);
+    assert!((own_share(&zero, &zero, &after, 4.0, &[0, 1]) - 1.0).abs() < 1e-9);
+    assert!((own_share(&zero, &zero, &after, 4.0, &[0]) - 0.9).abs() < 1e-9);
+    assert!(own_share(&zero, &zero, &after, 4.0, &[2, 3]) < OWN_KIND);
+    assert_eq!(own_share(&zero, &zero, &zero, 4.0, &[0]), 0.0);
+}
+
+#[test]
+fn other_work_before_the_run_is_taken_off_and_a_hidden_run_fails() {
+    // 10 busy ticks per CPU in the quarter second before: 40 over the run is other work.
+    let base = [(0, 0), (0, 0), (0, 0), (0, 0)];
+    let before = [(10, 25), (10, 25), (10, 25), (10, 25)];
+    let after = [(150, 125), (50, 125), (50, 125), (50, 125)];
+    assert!((own_share(&base, &before, &after, 4.0, &[0]) - 1.0).abs() < 1e-9);
+    // Every CPU fully busy before and during: nothing left, so the run was not seen.
+    let full = [(25, 25), (25, 25), (25, 25), (25, 25)];
+    let after = [(125, 125), (125, 125), (125, 125), (125, 125)];
+    assert_eq!(own_share(&base, &full, &after, 4.0, &[0]), 0.0);
 }
 
 #[test]
