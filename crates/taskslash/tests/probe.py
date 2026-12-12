@@ -5,13 +5,18 @@
 Starts two processes that each burn <cpu_seconds_per_process> of their own CPU time (CPU time, not
 wall time, so a loaded machine changes how long it takes, not how much CPU it uses). While they
 run, holds <mem_mib> MiB with every page written, and writes and fsyncs a <write_mib> MiB file in
-<dir>, removed at the end.
+<dir>, removed at the end. It stays alive at least HOLD seconds after its last write, because
+bytes written are read from /proc/<pid>/io only while the process is alive.
 """
 
 import multiprocessing
 import os
 import sys
 import time
+
+# How long the main process stays alive after its last write: four of the sampler's 250 ms
+# intervals; the largest gap between samples seen under load was 253 ms.
+HOLD = 1.0
 
 
 def burn(cpu_seconds):
@@ -43,8 +48,13 @@ def main():
             os.fsync(fd)
             os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
         os.close(fd)
+        last_write = time.monotonic()
         for worker in workers:
             worker.join()
+        # A job's bytes written are read from /proc/<pid>/io, and only while the process is alive:
+        # writes after the last sample that saw it are lost. Stay alive HOLD seconds past the last
+        # write, so a sample sees the whole total even when the writes end just before exit.
+        time.sleep(max(0.0, HOLD - (time.monotonic() - last_write)))
     finally:
         os.remove(path)
     del held
