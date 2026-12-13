@@ -418,9 +418,6 @@ fn a_command_that_reads_the_terminal_gets_it() {
     shell.stops_a_sleep();
 }
 
-// Not on macOS yet: after the client's own SIGTTIN stop is continued, the client stops again with
-// the command still stopped, so the read never gets the terminal. Its cause is still open.
-#[cfg(not(target_os = "macos"))]
 #[test]
 fn a_command_of_a_nested_run_that_reads_the_terminal_gets_it() {
     let mut shell = Shell::start();
@@ -478,9 +475,6 @@ fn a_key_for_a_pager_that_lost_the_terminal_does_not_stop_the_run() {
     assert!(!shell.screen().contains("Stopped"), "{:?}", shell.screen());
 }
 
-// Not on macOS yet: after the client's own SIGTTIN stop is continued, the client stops again with
-// the command still stopped, so the read never gets the terminal. Its cause is still open.
-#[cfg(not(target_os = "macos"))]
 #[test]
 fn a_backgrounded_command_that_reads_the_terminal_gets_it_after_fg() {
     let mut shell = Shell::start();

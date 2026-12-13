@@ -62,6 +62,33 @@ static TICKS: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_os = "macos")]
 static FIRED: AtomicU64 = AtomicU64::new(0);
 
+/// The write end of the pipe [`on_continue`] writes to, and the client's pid: a forked child runs
+/// the handler too until it execs, and must not write.
+#[cfg(target_os = "macos")]
+static CONTINUED: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+#[cfg(target_os = "macos")]
+static CLIENT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// The SIGCONT handler of the pipe path on macOS. Writes a byte for [`Forwarder::wait_for_continues`].
+/// Async-signal-safe: it only reads atomics and calls getpid and write, and keeps errno.
+#[cfg(target_os = "macos")]
+extern "C" fn on_continue(_: libc::c_int) {
+    // SAFETY: __error returns this thread's errno; getpid and write are async-signal-safe, and a
+    // full pipe only drops a byte that would say the same as the ones in it.
+    unsafe {
+        let saved = *libc::__error();
+        if libc::getpid() == CLIENT.load(Ordering::Relaxed) {
+            let byte = 0_u8;
+            libc::write(
+                CONTINUED.load(Ordering::Relaxed),
+                (&raw const byte).cast(),
+                1,
+            );
+        }
+        *libc::__error() = saved;
+    }
+}
+
 /// How long the copy loop waits for more output once the command has exited, and its poll period.
 pub(crate) const DRAIN: Duration = Duration::from_millis(100);
 /// The signals the client forwards to the command's process group.
@@ -252,7 +279,8 @@ fn held_signals(piped: bool) -> libc::sigset_t {
             for signal in FORWARDED_PIPED {
                 libc::sigaddset(&raw mut set, signal);
             }
-            // Still continues a stopped client; held so that the forwarder hears of it.
+            // Still continues a stopped client; held so that the forwarder hears of it (on macOS,
+            // one thread of its own lets it in: see [`Forwarder::wait_for_continues`]).
             libc::sigaddset(&raw mut set, libc::SIGCONT);
             // A pager reading keys while the command has the terminal: it waits, not the client.
             libc::sigaddset(&raw mut set, libc::SIGTTIN);
@@ -292,6 +320,34 @@ pub(crate) fn hold_signals() {
 fn hold(signals: &libc::sigset_t) {
     // SAFETY: `signals` is an initialised set; the old mask is not wanted.
     unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, signals, std::ptr::null_mut()) };
+}
+
+/// Opens the pipe [`on_continue`] writes to and installs it as the SIGCONT handler. Returns the
+/// read end.
+#[cfg(target_os = "macos")]
+fn catch_continue() -> io::Result<OwnedFd> {
+    let mut ends = [0; 2];
+    // SAFETY: pipe fills `ends` with two new fds, each then owned once; fcntl only sets their
+    // flags; the handler is async-signal-safe and `action` is initialised before sigaction reads it.
+    unsafe {
+        errno(libc::pipe(ends.as_mut_ptr()), ())?;
+        let read = OwnedFd::from_raw_fd(ends[0]);
+        for fd in ends {
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+        libc::fcntl(ends[1], libc::F_SETFL, libc::O_NONBLOCK);
+        CLIENT.store(libc::getpid(), Ordering::Relaxed);
+        CONTINUED.store(ends[1], Ordering::Relaxed);
+        let mut action = std::mem::zeroed::<libc::sigaction>();
+        action.sa_sigaction = on_continue as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        action.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&raw mut action.sa_mask);
+        errno(
+            libc::sigaction(libc::SIGCONT, &raw const action, std::ptr::null_mut()),
+            (),
+        )?;
+        Ok(read)
+    }
 }
 
 /// Stops the client with `signal`, a stop the calling thread holds, and with `group` the rest of its
@@ -432,6 +488,13 @@ impl Forwarder {
             libc::sigdelset(&raw mut wanted, libc::SIGTTIN);
             libc::sigdelset(&raw mut wanted, libc::SIGTTOU);
         }
+        #[cfg(target_os = "macos")]
+        let continues = master.is_none().then(catch_continue).and_then(Result::ok);
+        #[cfg(target_os = "macos")]
+        if continues.is_some() {
+            // SAFETY: removes a signal from a local, initialised set.
+            unsafe { libc::sigdelset(&raw mut wanted, libc::SIGCONT) };
+        }
         let forwarder = Arc::new(Self {
             state: Mutex::default(),
             master,
@@ -441,7 +504,36 @@ impl Forwarder {
         });
         let waiting = Arc::clone(&forwarder);
         thread::spawn(move || waiting.wait_for_signals(wanted));
+        #[cfg(target_os = "macos")]
+        if let Some(continues) = continues {
+            let waiting = Arc::clone(&forwarder);
+            thread::spawn(move || waiting.wait_for_continues(&continues));
+        }
         forwarder
+    }
+
+    /// Calls [`Self::resume`] for each SIGCONT on macOS's pipe path. XNU marks the client stopped
+    /// for good when `sigwait` takes the SIGCONT that continued it: the client runs on, but `wait4`
+    /// no longer reports the command's next stop, and a child it forks starts stopped. A SIGCONT
+    /// that a handler takes leaves it running. This thread is the one that lets it in, at all times:
+    /// one that comes while every thread holds it is dropped.
+    #[cfg(target_os = "macos")]
+    fn wait_for_continues(&self, continues: &OwnedFd) {
+        // SAFETY: fills a local set and changes this thread's mask; `byte` outlives the read.
+        unsafe {
+            let mut set = std::mem::zeroed::<libc::sigset_t>();
+            libc::sigemptyset(&raw mut set);
+            libc::sigaddset(&raw mut set, libc::SIGCONT);
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const set, std::ptr::null_mut());
+            let mut byte = 0_u8;
+            loop {
+                match libc::read(continues.as_raw_fd(), (&raw mut byte).cast(), 1) {
+                    1 => self.resume(),
+                    -1 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {}
+                    _ => return,
+                }
+            }
+        }
     }
 
     fn wait_for_signals(&self, wanted: libc::sigset_t) {
