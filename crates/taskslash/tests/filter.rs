@@ -572,12 +572,17 @@ fn a_typed_ctrl_c_ends_a_filter_that_prints_without_end() {
 #[test]
 fn a_ctrl_z_or_ctrl_backslash_typed_while_the_filter_finishes_does_nothing() {
     for piped in [false, true] {
-        let daemon = Daemon::with_filter("cat >held.$$; echo >over; sleep 3; exec cat held.$$");
+        // A filter that holds output prints only once both keys are typed: a fixed sleep would sit
+        // inside `HUNG`. One that holds nothing prints at once, so no wait counts against its `HUNG`.
+        let daemon = Daemon::with_filter(
+            "cat >held.$$; echo >over; i=0; [ -s held.$$ ] && until [ -e typed ] || [ $((i += 1)) -gt 400 ]; do sleep 0.05; done; exec cat held.$$",
+        );
         let mut run = Typed::start(&daemon.job("echo one"), piped);
         run.type_after_the_command(&daemon, b"\x1a");
         // Apart, so a stopped run is seen as one before the next key could kill it.
         thread::sleep(Duration::from_millis(500));
         run.keys.write_all(b"\x1c").unwrap();
+        fs::write(daemon.dir.join("typed"), "").unwrap();
         let screen = run.end();
         if !piped {
             assert_eq!(text(&screen), "one\r\n");
