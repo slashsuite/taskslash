@@ -50,9 +50,12 @@ fn settle_signal() -> libc::c_int {
 }
 
 /// The signal that ends a tick of the forwarder's wait on macOS ([`next_signal`]), sent to its
-/// thread alone.
+/// thread alone. Every thread holds it, so its default action must be to ignore it: then a copy sent
+/// from outside does nothing, as on Linux, where the client does not hold it. `sigwait` takes the
+/// lowest pending signal first, so it is numbered above SIGTSTP, SIGCONT and SIGTTIN (a tick never
+/// comes before a pending `fg`) and below [`settle_signal`]: SIGIO, 23. Nothing here sets `O_ASYNC`.
 #[cfg(target_os = "macos")]
-const TICK: libc::c_int = libc::SIGUSR1;
+const TICK: libc::c_int = libc::SIGIO;
 /// The number of the tick the forwarder last armed, and of the last one sent.
 #[cfg(target_os = "macos")]
 static TICKS: AtomicU64 = AtomicU64::new(0);
@@ -353,7 +356,8 @@ fn next_signal(wanted: libc::sigset_t, tick: bool) -> (libc::c_int, bool) {
 /// waits on another thread, so a tick cannot poll it: a thread of its own sends this one [`TICK`]
 /// after [`DRAIN`] instead, and `sigwait`, which sees every thread's, waits for both. It takes the
 /// lowest pending one as Linux does, so [`settle_signal`] still comes after the signals sent before
-/// it. The forwarder never sees a stop of the client's own:
+/// it. A [`TICK`] sent from outside is taken as a tick, or as a stale one, and does nothing. The
+/// forwarder never sees a stop of the client's own:
 /// [`suspend`] sends it only to the one thread that lets it in.
 #[cfg(target_os = "macos")]
 fn next_signal(wanted: libc::sigset_t, tick: bool) -> (libc::c_int, bool) {

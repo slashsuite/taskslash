@@ -297,6 +297,29 @@ fn a_command_that_ignores_sigterm_is_killed_after_the_grace_and_a_second_cancel_
 }
 
 #[test]
+fn sigusr1_from_outside_ends_the_client_as_its_default_action_does() {
+    use std::os::unix::process::ExitStatusExt;
+    let daemon = Daemon::start("usr1");
+    let mut run = daemon.spawn("usr1", "exec sleep 30");
+    daemon.running("usr1");
+    let pid = libc::pid_t::try_from(run.id()).unwrap();
+    // SAFETY: signals the client this test started.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGUSR1) }, 0);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = run.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the client lived on after SIGUSR1"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.signal(), Some(libc::SIGUSR1), "{status:?}");
+}
+
+#[test]
 fn cancelling_a_job_the_daemon_does_not_hold_exits_1() {
     let daemon = Daemon::start("unknown");
     let (code, stdout, stderr) = daemon.cancel(999, &[]);
