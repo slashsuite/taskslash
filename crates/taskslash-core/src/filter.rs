@@ -288,11 +288,25 @@ impl Stream {
 }
 
 /// How many bytes wait in the pipe `fd` is an end of.
+#[cfg(not(target_os = "macos"))]
 fn waiting(fd: RawFd) -> usize {
     let mut bytes: libc::c_int = 0;
     // SAFETY: FIONREAD writes one int.
     unsafe { libc::ioctl(fd, libc::FIONREAD, &raw mut bytes) };
     usize::try_from(bytes).unwrap_or(0)
+}
+
+/// How many bytes wait in the pipe `fd` is an end of. On macOS FIONREAD tells 0 on a pipe's write
+/// end; fstat's size is the unread count at either end.
+#[cfg(target_os = "macos")]
+fn waiting(fd: RawFd) -> usize {
+    // SAFETY: fstat writes one stat, which starts zeroed.
+    let size = unsafe {
+        let mut stat = std::mem::zeroed::<libc::stat>();
+        libc::fstat(fd, &raw mut stat);
+        stat.st_size
+    };
+    usize::try_from(size).unwrap_or(0)
 }
 
 /// Where filtered bytes go: the log, then the caller.
@@ -541,4 +555,21 @@ fn read_fd(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
     // SAFETY: `buf` is valid for `buf.len()` bytes and `fd` is open.
     let got = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
     usize::try_from(got).map_err(|_| io::Error::last_os_error())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::waiting;
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+
+    #[test]
+    fn what_waits_in_a_pipe_is_told_at_either_end() {
+        let (mut reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(b"hello").unwrap();
+        assert_eq!(waiting(writer.as_raw_fd()), 5);
+        assert_eq!(waiting(reader.as_raw_fd()), 5);
+        reader.read_exact(&mut [0; 2]).unwrap();
+        assert_eq!(waiting(writer.as_raw_fd()), 3);
+    }
 }
