@@ -49,11 +49,6 @@ fn settle_signal() -> libc::c_int {
     libc::SIGUSR2
 }
 
-/// How many SIGTSTPs the client has sent its own group (`suspend`) that the forwarder has not taken
-/// yet. macOS's `sigwait` gives no sender, so this tells the forwarder which ones are the client's.
-#[cfg(target_os = "macos")]
-static OWN_STOPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
 /// The signal that ends a tick of the forwarder's wait on macOS ([`next_signal`]), sent to its
 /// thread alone.
 #[cfg(target_os = "macos")]
@@ -303,21 +298,34 @@ fn suspend(signal: libc::c_int, group: bool) {
     // SAFETY: fills a local set and changes this thread's mask. All of it is pending before the
     // unblock: one sent after it could come after the SIGCONT, and stop the client again. The
     // one to this thread is the one no other thread can take.
+    #[cfg(target_os = "linux")]
     unsafe {
         let mut stop = std::mem::zeroed::<libc::sigset_t>();
         libc::sigemptyset(&raw mut stop);
         libc::sigaddset(&raw mut stop, signal);
         libc::pthread_kill(libc::pthread_self(), signal);
         if group {
-            // Only a SIGTSTP is taken back off the count: the forwarder never waits for SIGTTIN
-            // or SIGTTOU.
-            #[cfg(target_os = "macos")]
-            if signal == libc::SIGTSTP {
-                OWN_STOPS.fetch_add(1, Ordering::AcqRel);
-            }
             libc::kill(0, signal);
         }
         libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const stop, std::ptr::null_mut());
+        hold(&stop);
+    }
+    // SAFETY: as above. macOS's `sigwait` takes a signal pending for any thread, so a stop that
+    // waited for the unblock could go to the forwarder instead, which would take it for a Ctrl-Z
+    // and pass it on, and the client would not stop. The stop is sent once this thread lets it
+    // in, the one thread that does: XNU gives it to this thread, which stops before the call
+    // returns, so none is left to come after the SIGCONT.
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let mut stop = std::mem::zeroed::<libc::sigset_t>();
+        libc::sigemptyset(&raw mut stop);
+        libc::sigaddset(&raw mut stop, signal);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const stop, std::ptr::null_mut());
+        if group {
+            libc::kill(0, signal);
+        } else {
+            libc::pthread_kill(libc::pthread_self(), signal);
+        }
         hold(&stop);
     }
 }
@@ -345,7 +353,8 @@ fn next_signal(wanted: libc::sigset_t, tick: bool) -> (libc::c_int, bool) {
 /// waits on another thread, so a tick cannot poll it: a thread of its own sends this one [`TICK`]
 /// after [`DRAIN`] instead, and `sigwait`, which sees every thread's, waits for both. It takes the
 /// lowest pending one as Linux does, so [`settle_signal`] still comes after the signals sent before
-/// it. A SIGTSTP is the client's own while [`OWN_STOPS`] counts one.
+/// it. The forwarder never sees a stop of the client's own:
+/// [`suspend`] sends it only to the one thread that lets it in.
 #[cfg(target_os = "macos")]
 fn next_signal(wanted: libc::sigset_t, tick: bool) -> (libc::c_int, bool) {
     let armed = tick.then(|| {
@@ -376,11 +385,7 @@ fn next_signal(wanted: libc::sigset_t, tick: bool) -> (libc::c_int, bool) {
             }
             continue;
         }
-        let own = signal == libc::SIGTSTP
-            && OWN_STOPS
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
-                .is_ok();
-        return (signal, own);
+        return (signal, false);
     }
 }
 
