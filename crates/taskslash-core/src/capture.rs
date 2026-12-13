@@ -53,7 +53,8 @@ fn settle_signal() -> libc::c_int {
 /// thread alone. Every thread holds it, so its default action must be to ignore it: then a copy sent
 /// from outside does nothing, as on Linux, where the client does not hold it. `sigwait` takes the
 /// lowest pending signal first, so it is numbered above SIGTSTP, SIGCONT and SIGTTIN (a tick never
-/// comes before a pending `fg`) and below [`settle_signal`]: SIGIO, 23. Nothing here sets `O_ASYNC`.
+/// comes before a pending `fg`; on the pipe path, where another thread takes SIGCONT,
+/// [`Forwarder::suspend_if_held_up`] catches up with it first) and below [`settle_signal`]: SIGIO, 23. Nothing here sets `O_ASYNC`.
 #[cfg(target_os = "macos")]
 const TICK: libc::c_int = libc::SIGIO;
 /// The number of the tick the forwarder last armed, and of the last one sent.
@@ -62,27 +63,40 @@ static TICKS: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_os = "macos")]
 static FIRED: AtomicU64 = AtomicU64::new(0);
 
-/// The write end of the pipe [`on_continue`] writes to, and the client's pid: a forked child runs
-/// the handler too until it execs, and must not write.
+/// The signal [`Forwarder::catch_up`] sends the thread that takes SIGCONT on macOS's pipe path
+/// ([`Forwarder::wait_for_continues`]). XNU hands a thread its pending signals lowest number first,
+/// and the SIGCONT handler holds this one, so it comes after every SIGCONT that came before it.
+/// Nothing else here uses SIGVTALRM: one sent from outside answers a catch up nobody waits for.
+#[cfg(target_os = "macos")]
+const CATCH_UP: libc::c_int = libc::SIGVTALRM;
+/// The write end of the pipe [`on_continue`] writes to; the client's pid, since a forked child runs
+/// the handler too until it execs; and the number of the last catch up asked for.
 #[cfg(target_os = "macos")]
 static CONTINUED: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 #[cfg(target_os = "macos")]
 static CLIENT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-
-/// The SIGCONT handler of the pipe path on macOS. Writes a byte for [`Forwarder::wait_for_continues`].
-/// Async-signal-safe: it only reads atomics and calls getpid and write, and keeps errno.
 #[cfg(target_os = "macos")]
-extern "C" fn on_continue(_: libc::c_int) {
-    // SAFETY: __error returns this thread's errno; getpid and write are async-signal-safe, and a
-    // full pipe only drops a byte that would say the same as the ones in it.
+static CATCH_UPS: AtomicU64 = AtomicU64::new(0);
+
+/// The handler of SIGCONT and [`CATCH_UP`] on macOS's pipe path. Writes 0 for a SIGCONT, or the
+/// number of the last catch up, for [`Forwarder::wait_for_continues`]. Async-signal-safe: it reads
+/// atomics, calls getpid and write, and keeps errno.
+#[cfg(target_os = "macos")]
+extern "C" fn on_continue(signal: libc::c_int) {
+    // SAFETY: __error returns this thread's errno. A write of 8 bytes to a pipe is whole or none.
     unsafe {
         let saved = *libc::__error();
         if libc::getpid() == CLIENT.load(Ordering::Relaxed) {
-            let byte = 0_u8;
+            let asked = if signal == CATCH_UP {
+                CATCH_UPS.load(Ordering::Acquire)
+            } else {
+                0
+            };
+            let message = asked.to_ne_bytes();
             libc::write(
                 CONTINUED.load(Ordering::Relaxed),
-                (&raw const byte).cast(),
-                1,
+                message.as_ptr().cast(),
+                message.len(),
             );
         }
         *libc::__error() = saved;
@@ -279,8 +293,8 @@ fn held_signals(piped: bool) -> libc::sigset_t {
             for signal in FORWARDED_PIPED {
                 libc::sigaddset(&raw mut set, signal);
             }
-            // Still continues a stopped client; held so that the forwarder hears of it (on macOS,
-            // one thread of its own lets it in: see [`Forwarder::wait_for_continues`]).
+            // Still continues a stopped client; held so that the forwarder hears of it (on macOS, one
+            // thread of its own lets it in: see [`Forwarder::wait_for_continues`]).
             libc::sigaddset(&raw mut set, libc::SIGCONT);
             // A pager reading keys while the command has the terminal: it waits, not the client.
             libc::sigaddset(&raw mut set, libc::SIGTTIN);
@@ -322,16 +336,16 @@ fn hold(signals: &libc::sigset_t) {
     unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, signals, std::ptr::null_mut()) };
 }
 
-/// Opens the pipe [`on_continue`] writes to and installs it as the SIGCONT handler. Returns the
-/// read end.
+/// Opens the pipe [`on_continue`] writes to and makes it the handler of SIGCONT and [`CATCH_UP`].
+/// Returns the read end.
 #[cfg(target_os = "macos")]
-fn catch_continue() -> io::Result<OwnedFd> {
+fn catch_continue() -> io::Result<File> {
     let mut ends = [0; 2];
-    // SAFETY: pipe fills `ends` with two new fds, each then owned once; fcntl only sets their
-    // flags; the handler is async-signal-safe and `action` is initialised before sigaction reads it.
+    // SAFETY: pipe fills `ends` with two new fds, each owned once; fcntl only sets their flags; the
+    // handler is async-signal-safe and `action` is initialised before sigaction reads it.
     unsafe {
         errno(libc::pipe(ends.as_mut_ptr()), ())?;
-        let read = OwnedFd::from_raw_fd(ends[0]);
+        let (read, write) = (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1]));
         for fd in ends {
             libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
         }
@@ -340,13 +354,24 @@ fn catch_continue() -> io::Result<OwnedFd> {
         CONTINUED.store(ends[1], Ordering::Relaxed);
         let mut action = std::mem::zeroed::<libc::sigaction>();
         action.sa_sigaction = on_continue as extern "C" fn(libc::c_int) as libc::sighandler_t;
-        action.sa_flags = libc::SA_RESTART;
+        // A SIGCONT may come in its own handler, which holds a catch up until it is over: else the
+        // catch up's handler would run first.
+        action.sa_flags = libc::SA_RESTART | libc::SA_NODEFER;
         libc::sigemptyset(&raw mut action.sa_mask);
+        libc::sigaddset(&raw mut action.sa_mask, CATCH_UP);
         errno(
             libc::sigaction(libc::SIGCONT, &raw const action, std::ptr::null_mut()),
             (),
         )?;
-        Ok(read)
+        action.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&raw mut action.sa_mask);
+        errno(
+            libc::sigaction(CATCH_UP, &raw const action, std::ptr::null_mut()),
+            (),
+        )?;
+        // Open for as long as the process lives.
+        let _ = std::os::fd::IntoRawFd::into_raw_fd(write);
+        Ok(File::from(read))
     }
 }
 
@@ -461,6 +486,13 @@ struct Forwarder {
     writes: AtomicU64,
     /// Told when `Forwarding::settling` is over.
     settled: Condvar,
+    /// The thread that takes SIGCONT on macOS's pipe path, and the last catch up it answered.
+    #[cfg(target_os = "macos")]
+    continuer: std::sync::OnceLock<libc::pthread_t>,
+    #[cfg(target_os = "macos")]
+    caught_up: Mutex<u64>,
+    #[cfg(target_os = "macos")]
+    caught_up_changed: Condvar,
 }
 
 #[derive(Default)]
@@ -489,7 +521,11 @@ impl Forwarder {
             libc::sigdelset(&raw mut wanted, libc::SIGTTOU);
         }
         #[cfg(target_os = "macos")]
-        let continues = master.is_none().then(catch_continue).and_then(Result::ok);
+        let continues = master.is_none().then(catch_continue).and_then(|caught| {
+            caught
+                .inspect_err(|e| eprintln!("taskslash: warning: no SIGCONT handler: {e}"))
+                .ok()
+        });
         #[cfg(target_os = "macos")]
         if continues.is_some() {
             // SAFETY: removes a signal from a local, initialised set.
@@ -501,38 +537,80 @@ impl Forwarder {
             stop: Arc::clone(stop),
             writes: AtomicU64::new(0),
             settled: Condvar::new(),
+            #[cfg(target_os = "macos")]
+            continuer: std::sync::OnceLock::new(),
+            #[cfg(target_os = "macos")]
+            caught_up: Mutex::new(0),
+            #[cfg(target_os = "macos")]
+            caught_up_changed: Condvar::new(),
         });
         let waiting = Arc::clone(&forwarder);
         thread::spawn(move || waiting.wait_for_signals(wanted));
         #[cfg(target_os = "macos")]
         if let Some(continues) = continues {
+            use std::os::unix::thread::JoinHandleExt;
             let waiting = Arc::clone(&forwarder);
-            thread::spawn(move || waiting.wait_for_continues(&continues));
+            let thread = thread::spawn(move || waiting.wait_for_continues(continues));
+            // Set once, here; the thread lives until the process exits.
+            let _ = forwarder.continuer.set(thread.as_pthread_t());
         }
         forwarder
     }
 
-    /// Calls [`Self::resume`] for each SIGCONT on macOS's pipe path. XNU marks the client stopped
-    /// for good when `sigwait` takes the SIGCONT that continued it: the client runs on, but `wait4`
-    /// no longer reports the command's next stop, and a child it forks starts stopped. A SIGCONT
-    /// that a handler takes leaves it running. This thread is the one that lets it in, at all times:
-    /// one that comes while every thread holds it is dropped.
+    /// Passes each SIGCONT to [`Self::resume`] on macOS's pipe path, and answers each catch up. XNU
+    /// marks the client stopped for good when `sigwait` takes the SIGCONT that continued it: the
+    /// client runs on, but `wait4` no longer reports the command's next stop, and a child it forks
+    /// starts stopped. A SIGCONT that a handler takes leaves it running. This thread lets SIGCONT in
+    /// at all times, and no other does: XNU leaves one that comes while every thread holds it with
+    /// a thread that holds it, for good.
     #[cfg(target_os = "macos")]
-    fn wait_for_continues(&self, continues: &OwnedFd) {
-        // SAFETY: fills a local set and changes this thread's mask; `byte` outlives the read.
+    fn wait_for_continues(&self, mut continues: File) {
+        // SAFETY: fills a local set and changes this thread's mask.
         unsafe {
             let mut set = std::mem::zeroed::<libc::sigset_t>();
             libc::sigemptyset(&raw mut set);
             libc::sigaddset(&raw mut set, libc::SIGCONT);
+            libc::sigaddset(&raw mut set, CATCH_UP);
             libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const set, std::ptr::null_mut());
-            let mut byte = 0_u8;
-            loop {
-                match libc::read(continues.as_raw_fd(), (&raw mut byte).cast(), 1) {
-                    1 => self.resume(),
-                    -1 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {}
-                    _ => return,
+        }
+        let mut message = [0; 8];
+        loop {
+            if let Err(e) = continues.read_exact(&mut message) {
+                eprintln!("taskslash: warning: a SIGCONT no longer continues the command: {e}");
+                return;
+            }
+            match u64::from_ne_bytes(message) {
+                0 => self.resume(),
+                asked => {
+                    let mut caught = self
+                        .caught_up
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    *caught = (*caught).max(asked);
+                    self.caught_up_changed.notify_all();
                 }
             }
+        }
+    }
+
+    /// Returns once every SIGCONT that came before is passed to [`Self::resume`] (macOS's pipe path).
+    #[cfg(target_os = "macos")]
+    fn catch_up(&self) {
+        let Some(&thread) = self.continuer.get() else {
+            return;
+        };
+        let asked = CATCH_UPS.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut caught = self
+            .caught_up
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // SAFETY: the thread lives until the process exits.
+        unsafe { libc::pthread_kill(thread, CATCH_UP) };
+        while *caught < asked {
+            caught = self
+                .caught_up_changed
+                .wait(caught)
+                .unwrap_or_else(PoisonError::into_inner);
         }
     }
 
@@ -563,8 +641,16 @@ impl Forwarder {
     /// the shell would never get its terminal back.
     fn suspend_if_held_up(&self, writes: &mut u64) {
         let before = std::mem::replace(writes, self.writes.load(Ordering::Acquire));
+        let held_up = |state: &Forwarding| {
+            state.suspended && state.ended && *writes % 2 == 1 && *writes == before
+        };
+        // An `fg` that came first goes on instead.
+        #[cfg(target_os = "macos")]
+        if held_up(&self.state()) {
+            self.catch_up();
+        }
         let mut state = self.state();
-        if state.suspended && state.ended && *writes % 2 == 1 && *writes == before {
+        if held_up(&state) {
             state.suspended = false;
             drop(state);
             suspend(libc::SIGTSTP, false);
@@ -583,6 +669,12 @@ impl Forwarder {
                 .settled
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
+        }
+        // On macOS a SIGCONT goes to a thread of its own: it is passed on first too.
+        #[cfg(target_os = "macos")]
+        {
+            drop(state);
+            self.catch_up();
         }
     }
 
@@ -1501,6 +1593,10 @@ fn wait(pid: libc::pid_t, caller: &Caller, forwarder: &Forwarder) -> io::Result<
                     }
                 }
             }
+            // On macOS the SIGCONT that continued the client goes to a thread of its own. It is passed
+            // on before the command goes on, or it could come after the next Ctrl-Z and undo it.
+            #[cfg(target_os = "macos")]
+            forwarder.catch_up();
             caller.take();
             if hang_up {
                 hung_up = true;
