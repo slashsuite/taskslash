@@ -297,9 +297,7 @@ fn waiting(fd: RawFd) -> usize {
 }
 
 /// How many bytes wait in the pipe `fd` is an end of. On macOS FIONREAD tells 0 on a pipe's write
-/// end whatever waits in it, so a filter's stdin was closed before the filter had read a byte, and
-/// its reads never moved its clock: `HUNG` then counted its start too. A pipe's size is the count
-/// at either end.
+/// end; fstat's size is the unread count at either end.
 #[cfg(target_os = "macos")]
 fn waiting(fd: RawFd) -> usize {
     // SAFETY: fstat writes one stat, which starts zeroed.
