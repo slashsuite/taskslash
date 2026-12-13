@@ -58,6 +58,87 @@ static OWN_STOPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsiz
 /// thread alone.
 #[cfg(target_os = "macos")]
 const TICK: libc::c_int = libc::SIGUSR1;
+
+/// The SIGCONTs [`on_continue`] has had.
+#[cfg(target_os = "macos")]
+static CONTINUES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// macOS's SIGCONT handler on the pipe path. Every thread holds SIGCONT, and no `sigwait` takes it:
+/// when one does, XNU runs the client again but leaves it marked stopped (`ps` shows T), and then
+/// `wait4` never reports the command's next stop, so the next Ctrl-Z stops the command and the
+/// client's job, and nothing continues the command after `fg`. [`take_continue`] lets it in.
+#[cfg(target_os = "macos")]
+extern "C" fn on_continue(_: libc::c_int) {
+    CONTINUES.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Catches SIGCONT with [`on_continue`], restarting the calls it interrupts.
+#[cfg(target_os = "macos")]
+fn catch_continue() {
+    // SAFETY: an all-zero sigaction is valid; the handler only makes async-signal-safe calls.
+    unsafe {
+        let mut action = std::mem::zeroed::<libc::sigaction>();
+        action.sa_sigaction = on_continue as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        action.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&raw mut action.sa_mask);
+        libc::sigaction(libc::SIGCONT, &raw const action, std::ptr::null_mut());
+    }
+}
+
+/// Takes a SIGCONT that came to the client, if one is pending: whether one was.
+#[cfg(target_os = "macos")]
+fn take_continue() -> bool {
+    let before = CONTINUES.load(Ordering::Acquire);
+    // SAFETY: fills a local set and changes this thread's mask. A SIGCONT pending for this thread
+    // runs [`on_continue`] before the unblock returns.
+    unsafe {
+        let mut set = std::mem::zeroed::<libc::sigset_t>();
+        libc::sigemptyset(&raw mut set);
+        libc::sigaddset(&raw mut set, libc::SIGCONT);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const set, std::ptr::null_mut());
+        hold(&set);
+    }
+    CONTINUES.load(Ordering::Acquire) != before
+}
+
+/// The thread that waits for the command, as a number. XNU keeps a SIGCONT that every thread holds
+/// for this thread, so only it can take one: the forwarder wakes it with [`WAKE`] to look.
+#[cfg(target_os = "macos")]
+static WAITER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Wakes the waiting thread out of `wait4`. SIGINFO, which the client otherwise ignores; it has
+/// a handler that does nothing, since XNU drops an ignored signal.
+#[cfg(target_os = "macos")]
+const WAKE: libc::c_int = libc::SIGINFO;
+
+#[cfg(target_os = "macos")]
+extern "C" fn on_wake(_: libc::c_int) {}
+
+/// Lets [`WAKE`] in on this thread (`SIG_UNBLOCK`) or holds it (`SIG_BLOCK`). The waiting thread
+/// lets it in only in `wait4`: elsewhere it would cut short a wait that must run to its end.
+#[cfg(target_os = "macos")]
+fn let_wake(how: libc::c_int) {
+    // SAFETY: fills a local set and changes this thread's mask.
+    unsafe {
+        let mut set = std::mem::zeroed::<libc::sigset_t>();
+        libc::sigemptyset(&raw mut set);
+        libc::sigaddset(&raw mut set, WAKE);
+        libc::pthread_sigmask(how, &raw const set, std::ptr::null_mut());
+    }
+}
+
+/// Catches [`WAKE`] with [`on_wake`], without a restart, so `wait4` returns.
+#[cfg(target_os = "macos")]
+fn catch_wake() {
+    // SAFETY: an all-zero sigaction is valid; the handler does nothing.
+    unsafe {
+        let mut action = std::mem::zeroed::<libc::sigaction>();
+        action.sa_sigaction = on_wake as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        libc::sigemptyset(&raw mut action.sa_mask);
+        libc::sigaction(WAKE, &raw const action, std::ptr::null_mut());
+    }
+}
+
 /// The number of the tick the forwarder last armed, and of the last one sent.
 #[cfg(target_os = "macos")]
 static TICKS: AtomicU64 = AtomicU64::new(0);
@@ -320,6 +401,8 @@ fn suspend(signal: libc::c_int, group: bool) {
         libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const stop, std::ptr::null_mut());
         hold(&stop);
     }
+    #[cfg(target_os = "macos")]
+    take_continue();
 }
 
 /// Waits for the next of the `wanted` signals, at most a [`DRAIN`] tick when `tick`: (the signal, or
@@ -423,6 +506,12 @@ impl Forwarder {
             libc::sigdelset(&raw mut wanted, libc::SIGTTIN);
             libc::sigdelset(&raw mut wanted, libc::SIGTTOU);
         }
+        #[cfg(target_os = "macos")]
+        if master.is_none() {
+            catch_continue();
+            // SAFETY: removes a signal from a local, initialised set.
+            unsafe { libc::sigdelset(&raw mut wanted, libc::SIGCONT) };
+        }
         let forwarder = Arc::new(Self {
             state: Mutex::default(),
             master,
@@ -451,7 +540,18 @@ impl Forwarder {
                     self.settled.notify_all();
                 }
                 1.. => self.forward(signal),
-                _ => self.suspend_if_held_up(&mut writes),
+                _ => {
+                    // Each tick while a Ctrl-Z is out: a `bg` or `fg` of a command that did not stop.
+                    #[cfg(target_os = "macos")]
+                    if self.master.is_none() {
+                        let waiter = WAITER.load(Ordering::Acquire);
+                        if waiter != 0 {
+                            // SAFETY: the waiting thread lives as long as the forwarder runs.
+                            unsafe { libc::pthread_kill(waiter as libc::pthread_t, WAKE) };
+                        }
+                    }
+                    self.suspend_if_held_up(&mut writes);
+                }
             }
         }
     }
@@ -1334,15 +1434,36 @@ fn say_hung_up() {
 fn wait(pid: libc::pid_t, caller: &Caller, forwarder: &Forwarder) -> io::Result<(ExitStatus, u64)> {
     let mut hung_up = false;
     let mut late_hangups = LATE_HANGUPS;
+    #[cfg(target_os = "macos")]
+    if forwarder.master.is_none() {
+        catch_wake();
+        let_wake(libc::SIG_BLOCK);
+        // SAFETY: the calling thread's own id.
+        WAITER.store(unsafe { libc::pthread_self() } as usize, Ordering::Release);
+    }
     loop {
         let mut status = 0;
         // SAFETY: an all-zero rusage is valid.
         let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        #[cfg(target_os = "macos")]
+        let wake = forwarder
+            .master
+            .is_none()
+            .then(|| let_wake(libc::SIG_UNBLOCK));
         // SAFETY: waits for our own child; `status` and `usage` are written.
         let reaped = unsafe { libc::wait4(pid, &raw mut status, libc::WUNTRACED, &raw mut usage) };
+        #[cfg(target_os = "macos")]
+        if wake.is_some() {
+            let_wake(libc::SIG_BLOCK);
+        }
         if reaped < 0 {
             let e = io::Error::last_os_error();
             if e.kind() == io::ErrorKind::Interrupted {
+                // A wake: a `bg` or `fg` of a command that did not stop.
+                #[cfg(target_os = "macos")]
+                if forwarder.master.is_none() && take_continue() {
+                    forwarder.resume();
+                }
                 continue;
             }
             return Err(e);

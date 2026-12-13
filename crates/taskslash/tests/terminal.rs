@@ -675,6 +675,13 @@ fn ctrl_z_stops_the_command_and_fg_continues_it() {
             "ts sh -c 'echo $$ >pid; exec sleep 600' {stdin} | cat"
         ));
         let pid = shell.pid();
+        // macOS drops a SIGTSTP that comes while sh is still in its exec of sleep, so Ctrl-Z waits
+        // until sleep runs.
+        shell.until("the command to be sleep", |_| {
+            ps(&pid, "comm=")
+                .first()
+                .is_some_and(|comm| comm.ends_with("sleep"))
+        });
         for _ in 0..2 {
             shell.press("\x1a");
             shell.see("Stopped");
