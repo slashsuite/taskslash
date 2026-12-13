@@ -298,11 +298,23 @@ fn ps(pid: &str, columns: &str) -> Vec<String> {
         .collect()
 }
 
-/// Whether process `pid` is stopped.
+/// Whether process `pid` is stopped. Panics when `ps` finds no such process, so a caller that
+/// asserts the command goes on never passes on one that is gone.
 fn stopped(pid: &str) -> bool {
-    ps(pid, "stat=")
+    let stat = ps(pid, "stat=");
+    let stat = stat
         .first()
-        .is_some_and(|stat| stat.starts_with('T'))
+        .unwrap_or_else(|| panic!("ps found no process {pid}"));
+    stat.starts_with('T')
+}
+
+#[test]
+#[should_panic(expected = "ps found no process")]
+fn stopped_panics_for_a_process_that_is_gone() {
+    let mut child = Command::new("true").spawn().unwrap();
+    let pid = child.id().to_string();
+    child.wait().unwrap();
+    stopped(&pid);
 }
 
 #[test]
