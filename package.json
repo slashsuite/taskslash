@@ -24,11 +24,11 @@
     "audit": "bun audit"
   },
   "devDependencies": {
-    "@moonrepo/cli": "2.6.8",
+    "@moonrepo/cli": "2.6.9",
     "@types/bun": "catalog:",
-    "knip": "6.51.1",
-    "oxfmt": "0.81.0",
-    "oxlint": "1.96.0",
+    "knip": "6.55.0",
+    "oxfmt": "0.82.0",
+    "oxlint": "1.97.0",
     "oxlint-tsgolint": "7.0.2009",
     "typescript": "7.0.2",
     "vitest": "catalog:"
