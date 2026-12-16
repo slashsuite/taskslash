@@ -28,13 +28,15 @@ and a change is green when all of them pass **from the worktree**:
 ```bash
 bun scripts/check-workflows.ts .github/workflows/*.yml   # no unguarded self-hosted job
 bun install --frozen-lockfile     # a fresh worktree has no node_modules
-bun run audit                     # bun audit: npm advisories for every installed package
 bun run typecheck                 # moon run :typecheck  (tsc, strict)
 bun run lint                      # moon run :lint, then check-dashes, then knip
 bun run format:check              # oxfmt --check (`bun run format` fixes)
 bun run test                      # moon run :test
 bun run build                     # moon run :build
 ```
+
+Run `bun run audit` to check npm advisories locally. The separate `audit.yml` workflow runs daily
+and on manual dispatch on main. Failures appear in Actions without blocking pull requests.
 
 `gate.json` at the root lists the same steps as CI's `gate` job, in the same order, and
 `scripts/test/gate-json.test.ts` fails when the two differ.

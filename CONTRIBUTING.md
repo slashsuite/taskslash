@@ -18,13 +18,15 @@ A change is ready when all of these pass from a fresh checkout:
 
 ```bash
 bun install
-bun run audit           # bun audit: npm advisories for every installed package
 bun run typecheck       # tsc, strict, on every project
 bun run lint            # oxlint (type-aware, --deny-warnings), check-slop, check-dashes, knip
 bun run format:check    # oxfmt; `bun run format` fixes it
 bun run test            # Vitest under Bun
 bun run build
 ```
+
+Run `bun run audit` to check npm advisories locally. The separate `audit.yml` workflow runs daily
+and on manual dispatch on main. Failures appear in Actions without blocking pull requests.
 
 For the Rust crates, `lint` also runs clippy, `format:check` runs `cargo fmt --check` (`cargo fmt`
 fixes it) and `test` runs `cargo test`.

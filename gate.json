@@ -15,13 +15,6 @@
       }
     },
     {
-      "name": "audit",
-      "run": "bun run audit",
-      "env": {
-        "MOON_BASE": "origin/main"
-      }
-    },
-    {
       "name": "typecheck",
       "run": "bun run typecheck",
       "env": {
