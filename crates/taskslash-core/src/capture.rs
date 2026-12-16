@@ -62,6 +62,10 @@ const TICK: libc::c_int = libc::SIGIO;
 static TICKS: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_os = "macos")]
 static FIRED: AtomicU64 = AtomicU64::new(0);
+/// The pipe reader wakes the forwarder with the settle signal. Only the forwarder can tell when a Ctrl-Z
+/// it just took has reached the command, so the reader must not decide to discard a bg itself.
+#[cfg(target_os = "macos")]
+static CONTINUE_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// The signal [`Forwarder::catch_up`] sends the thread that takes SIGCONT on macOS's pipe path
 /// ([`Forwarder::wait_for_continues`]). XNU hands a thread its pending signals lowest number first,
@@ -580,7 +584,11 @@ impl Forwarder {
                 return;
             }
             match u64::from_ne_bytes(message) {
-                0 => self.resume(),
+                0 => {
+                    CONTINUE_PENDING.store(true, Ordering::Release);
+                    // SAFETY: signals this process, where only the forwarder takes it.
+                    unsafe { libc::kill(libc::getpid(), settle_signal()) };
+                }
                 asked => {
                     let mut caught = self
                         .caught_up
@@ -612,6 +620,8 @@ impl Forwarder {
                 .wait(caught)
                 .unwrap_or_else(PoisonError::into_inner);
         }
+        drop(caught);
+        self.resume();
     }
 
     fn wait_for_signals(&self, wanted: libc::sigset_t) {
@@ -626,6 +636,17 @@ impl Forwarder {
                 libc::SIGTSTP if own => {}
                 libc::SIGCONT => self.resume(),
                 signal if signal == settle_signal() => {
+                    #[cfg(target_os = "macos")]
+                    if CONTINUE_PENDING.load(Ordering::Acquire) {
+                        self.resume();
+                        // A concurrent settle may have shared this wake. Give it its own
+                        // marker after the signals it needs to drain.
+                        if self.state().settling {
+                            // SAFETY: only the forwarder takes this signal.
+                            unsafe { libc::kill(libc::getpid(), settle_signal()) };
+                        }
+                        continue;
+                    }
                     self.state().settling = false;
                     self.settled.notify_all();
                 }
@@ -707,6 +728,12 @@ impl Forwarder {
     /// did) reports nothing to [`wait`]. Then the command is continued here.
     fn resume(&self) {
         let mut state = self.state();
+        // A catch up and a wake can observe the same continue. Consume it under the lock so
+        // neither can return ahead of the other sending it, or undo the next Ctrl-Z.
+        #[cfg(target_os = "macos")]
+        if !CONTINUE_PENDING.swap(false, Ordering::AcqRel) && self.continuer.get().is_some() {
+            return;
+        }
         if !std::mem::take(&mut state.suspended) || state.ended {
             return;
         }
