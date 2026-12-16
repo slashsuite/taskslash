@@ -26,7 +26,7 @@ bun run build
 ```
 
 Run `bun run audit` to check npm advisories locally. The separate `audit.yml` workflow runs daily
-at 05:37 UTC and on manual dispatch on main. Failures appear in Actions without blocking pull requests.
+and on manual dispatch on main. Failures appear in Actions without blocking pull requests.
 
 For the Rust crates, `lint` also runs clippy, `format:check` runs `cargo fmt --check` (`cargo fmt`
 fixes it) and `test` runs `cargo test`.

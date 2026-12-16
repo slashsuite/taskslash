@@ -36,7 +36,7 @@ bun run build                     # moon run :build
 ```
 
 Run `bun run audit` to check npm advisories locally. The separate `audit.yml` workflow runs daily
-at 05:37 UTC and on manual dispatch on main. Failures appear in Actions without blocking pull requests.
+and on manual dispatch on main. Failures appear in Actions without blocking pull requests.
 
 `gate.json` at the root lists the same steps as CI's `gate` job, in the same order, and
 `scripts/test/gate-json.test.ts` fails when the two differ.

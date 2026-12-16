@@ -45,11 +45,11 @@ test("gate.json runs what CI's gate job runs, in the same order", () => {
     (s) => s.run && !excludedRuns.has(s.run) && !excludedNames.has(s.name),
   );
   expect(runs.length).toBeGreaterThan(0);
+  // gate.json runs every command from the root, so a step in another directory would differ.
   for (const step of runs) expect(step.directory).toBeUndefined();
   expect(local.steps.map((s) => s.run)).toEqual(runs.map((s) => s.run));
 });
 
-// Stub command exits without installing packages or contacting the registry.
 // A tolerated step failure lets later commands run. A tolerated job failure passes the gate.
 function succeeds(target: ReturnType<typeof job>, exits: Record<string, number>): boolean {
   for (const step of target.steps) {
