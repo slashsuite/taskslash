@@ -78,26 +78,64 @@ static CLIENT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(
 #[cfg(target_os = "macos")]
 static CATCH_UPS: AtomicU64 = AtomicU64::new(0);
 
-/// The handler of SIGCONT and [`CATCH_UP`] on macOS's pipe path. Writes 0 for a SIGCONT, or the
-/// number of the last catch up, for [`Forwarder::wait_for_continues`]. Async-signal-safe: it reads
-/// atomics, calls getpid and write, and keeps errno.
+/// The pipe carries only wakeups. A full pipe already guarantees a read, so even when
+/// the handler cannot write, the reader sees the continue and the latest acknowledgment.
+#[cfg(target_os = "macos")]
+struct Continues {
+    pending: AtomicBool,
+    acknowledged: AtomicU64,
+}
+
+#[cfg(target_os = "macos")]
+static CONTINUES: Continues = Continues::new();
+
+#[cfg(target_os = "macos")]
+impl Continues {
+    const fn new() -> Self {
+        Self {
+            pending: AtomicBool::new(false),
+            acknowledged: AtomicU64::new(0),
+        }
+    }
+
+    /// Called from a signal handler. Only lock-free atomics and async-signal-safe calls.
+    fn notify(&self, fd: RawFd, asked: Option<u64>) {
+        if let Some(asked) = asked {
+            self.acknowledged.fetch_max(asked, Ordering::Release);
+        } else {
+            self.pending.store(true, Ordering::Release);
+        }
+        // SAFETY: one byte is atomic. On permanent failure the client cannot safely
+        // continue or wait for a barrier. _exit does not run locks or destructors.
+        unsafe {
+            loop {
+                match libc::write(fd, b"x".as_ptr().cast(), 1) {
+                    1 => return,
+                    -1 if *libc::__error() == libc::EAGAIN => return,
+                    -1 if *libc::__error() == libc::EINTR => (),
+                    _ => libc::_exit(1),
+                }
+            }
+        }
+    }
+
+    fn take(&self, reader: &mut File) -> io::Result<(bool, u64)> {
+        reader.read_exact(&mut [0])?;
+        // Snapshot the barrier first. A handler interrupting us between these swaps
+        // cannot acknowledge a continue we have not yet collected.
+        let asked = self.acknowledged.swap(0, Ordering::Acquire);
+        Ok((self.pending.swap(false, Ordering::Acquire), asked))
+    }
+}
+
 #[cfg(target_os = "macos")]
 extern "C" fn on_continue(signal: libc::c_int) {
-    // SAFETY: __error returns this thread's errno. A write of 8 bytes to a pipe is whole or none.
+    // SAFETY: __error returns this thread's errno. Ignore a child between fork and exec.
     unsafe {
         let saved = *libc::__error();
         if libc::getpid() == CLIENT.load(Ordering::Relaxed) {
-            let asked = if signal == CATCH_UP {
-                CATCH_UPS.load(Ordering::Acquire)
-            } else {
-                0
-            };
-            let message = asked.to_ne_bytes();
-            libc::write(
-                CONTINUED.load(Ordering::Relaxed),
-                message.as_ptr().cast(),
-                message.len(),
-            );
+            let asked = (signal == CATCH_UP).then(|| CATCH_UPS.load(Ordering::Acquire));
+            CONTINUES.notify(CONTINUED.load(Ordering::Relaxed), asked);
         }
         *libc::__error() = saved;
     }
@@ -349,7 +387,7 @@ fn catch_continue() -> io::Result<File> {
         for fd in ends {
             libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
         }
-        libc::fcntl(ends[1], libc::F_SETFL, libc::O_NONBLOCK);
+        errno(libc::fcntl(ends[1], libc::F_SETFL, libc::O_NONBLOCK), ())?;
         CLIENT.store(libc::getpid(), Ordering::Relaxed);
         CONTINUED.store(ends[1], Ordering::Relaxed);
         let mut action = std::mem::zeroed::<libc::sigaction>();
@@ -585,34 +623,34 @@ impl Forwarder {
             libc::sigemptyset(&raw mut set);
             libc::sigaddset(&raw mut set, libc::SIGCONT);
             libc::sigaddset(&raw mut set, CATCH_UP);
-            libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const set, std::ptr::null_mut());
-        }
-        let mut message = [0; 8];
-        loop {
-            if let Err(e) = continues.read_exact(&mut message) {
-                eprintln!("taskslash: warning: a SIGCONT no longer continues the command: {e}");
-                return;
+            if libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const set, std::ptr::null_mut()) != 0 {
+                libc::_exit(1);
             }
-            match u64::from_ne_bytes(message) {
-                0 => {
-                    let mut state = self.state();
-                    state.continuing = true;
-                    // A settle already in progress drains the continue in catch_up.
-                    if state.marker != Marker::Idle {
-                        continue;
-                    }
+        }
+        loop {
+            let Ok((pending, asked)) = CONTINUES.take(&mut continues) else {
+                // No thread can acknowledge this or any future barrier.
+                std::process::exit(1);
+            };
+            if pending {
+                let mut state = self.state();
+                state.continuing = true;
+                // An outstanding wake or settle already drains the continue.
+                if state.marker == Marker::Idle {
                     state.marker = Marker::Wake;
                     // SAFETY: signals this process, where only the forwarder takes it.
-                    unsafe { libc::kill(libc::getpid(), settle_signal()) };
+                    if unsafe { libc::kill(libc::getpid(), settle_signal()) } != 0 {
+                        std::process::exit(1);
+                    }
                 }
-                asked => {
-                    let mut caught = self
-                        .caught_up
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    *caught = (*caught).max(asked);
-                    self.caught_up_changed.notify_all();
-                }
+            }
+            if asked != 0 {
+                let mut caught = self
+                    .caught_up
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                *caught = (*caught).max(asked);
+                self.caught_up_changed.notify_all();
             }
         }
     }
@@ -629,7 +667,9 @@ impl Forwarder {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         // SAFETY: the thread lives until the process exits.
-        unsafe { libc::pthread_kill(thread, CATCH_UP) };
+        if unsafe { libc::pthread_kill(thread, CATCH_UP) } != 0 {
+            std::process::exit(1);
+        }
         while *caught < asked {
             caught = self
                 .caught_up_changed
@@ -702,7 +742,10 @@ impl Forwarder {
         }
         state.marker = Marker::Settle;
         // SAFETY: signals this process, where only the forwarder's thread takes it.
-        unsafe { libc::kill(libc::getpid(), settle_signal()) };
+        if unsafe { libc::kill(libc::getpid(), settle_signal()) } != 0 && cfg!(target_os = "macos")
+        {
+            std::process::exit(1);
+        }
         while state.marker == Marker::Settle {
             state = self
                 .settled
@@ -1721,6 +1764,33 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_full_wake_pipe_keeps_the_continue_and_latest_barrier() {
+        use std::fs::File;
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+
+        let mut ends = [0; 2];
+        // SAFETY: pipe initializes both descriptors, each taken once, and fcntl sets flags.
+        let (mut read, mut write) = unsafe {
+            assert_eq!(libc::pipe(ends.as_mut_ptr()), 0);
+            assert_eq!(libc::fcntl(ends[1], libc::F_SETFL, libc::O_NONBLOCK), 0);
+            (File::from_raw_fd(ends[0]), File::from_raw_fd(ends[1]))
+        };
+        while write.write_all(b"x").is_ok() {}
+        assert_eq!(
+            write.write_all(b"x").unwrap_err().raw_os_error(),
+            Some(libc::EAGAIN)
+        );
+        let events = super::Continues::new();
+        events.notify(write.as_raw_fd(), None);
+        events.notify(write.as_raw_fd(), Some(7));
+        events.notify(write.as_raw_fd(), Some(8));
+        assert_eq!(events.take(&mut read).unwrap(), (true, 8));
+        assert_eq!(events.take(&mut read).unwrap(), (false, 0));
+    }
 
     /// Whether `pid` is gone, or a zombie nobody has reaped yet.
     fn gone(pid: &str) -> bool {
