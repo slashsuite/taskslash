@@ -9,72 +9,78 @@ const excludedRuns = new Set(["rustup toolchain install"]);
 const excludedNames = new Set(["Start a systemd user session"]);
 
 const root = join(import.meta.dirname, "../..");
-interface Step {
-  name?: string;
-  run?: string;
-  "working-directory"?: string;
-  "continue-on-error"?: boolean;
-}
-interface Job {
-  steps: Step[];
-  if?: string;
-  "continue-on-error"?: boolean;
+type Fields = Record<string, unknown>;
+const isRecord = (v: unknown): v is Fields =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+
+function record(value: unknown): Fields {
+  if (!isRecord(value)) throw new Error("Expected a mapping");
+  return value;
 }
 
-function workflow<Id extends string>(file: string) {
-  return Bun.YAML.parse(readFileSync(join(root, ".github/workflows", file), "utf8")) as {
-    on: Record<string, unknown>;
-    permissions: Record<string, string>;
-    jobs: Record<Id, Job>;
-  };
+function workflow(file: string) {
+  return record(Bun.YAML.parse(readFileSync(join(root, ".github/workflows", file), "utf8")));
 }
 
-const ci = workflow<"gate" | "macos" | "deny">("ci.yml");
-const reporting = workflow<"audit">("audit.yml");
-const local = JSON.parse(readFileSync(join(root, "gate.json"), "utf8")) as Job;
+function job(value: unknown) {
+  const fields = record(value);
+  if (!Array.isArray(fields.steps)) throw new Error("Expected job steps");
+  const steps = fields.steps.map(record).map((step) => ({
+    run: typeof step.run === "string" ? step.run : "",
+    name: typeof step.name === "string" ? step.name : "",
+    directory: step["working-directory"],
+    tolerated: step["continue-on-error"] ?? false,
+  }));
+  return { steps, tolerated: fields["continue-on-error"] ?? false, condition: fields.if };
+}
+
+const ci = workflow("ci.yml");
+const jobs = record(ci.jobs);
+const reporting = workflow("audit.yml");
+const local = job(JSON.parse(readFileSync(join(root, "gate.json"), "utf8")));
 const audit = "bun run audit";
 
 test("gate.json runs what CI's gate job runs, in the same order", () => {
-  const runs = ci.jobs.gate.steps.filter(
-    (s) => s.run && !excludedRuns.has(s.run.trim()) && !excludedNames.has(s.name ?? ""),
+  const runs = job(jobs.gate).steps.filter(
+    (s) => s.run && !excludedRuns.has(s.run) && !excludedNames.has(s.name),
   );
   expect(runs.length).toBeGreaterThan(0);
-  for (const step of runs) expect(step["working-directory"]).toBeUndefined();
-  expect(local.steps.map((s) => s.run)).toEqual(runs.map((s) => s.run?.trim()));
+  for (const step of runs) expect(step.directory).toBeUndefined();
+  expect(local.steps.map((s) => s.run)).toEqual(runs.map((s) => s.run));
 });
 
 // Stub command exits without installing packages or contacting the registry.
 // A tolerated step failure lets later commands run. A tolerated job failure passes the gate.
-function succeeds(job: Job, exits: Record<string, number>): boolean {
-  for (const step of job.steps) {
-    if (!step.run || !exits[step.run.trim()]) continue;
-    if (step["continue-on-error"]) continue;
-    return job["continue-on-error"] ?? false;
+function succeeds(target: ReturnType<typeof job>, exits: Record<string, number>): boolean {
+  for (const step of target.steps) {
+    if (!step.run || !exits[step.run]) continue;
+    if (step.tolerated) continue;
+    return target.tolerated !== false;
   }
   return true;
 }
 
 test("npm advisories stay outside pull requests and the local gate", () => {
   expect(ci.on).toHaveProperty("pull_request");
-  for (const job of [...Object.values(ci.jobs), local]) {
-    expect(succeeds(job, { [audit]: 1 })).toBe(true);
-    for (const step of job.steps) expect(step.run ?? "").not.toMatch(/\bbun (?:run )?audit\b/);
+  for (const target of [...Object.values(jobs).map(job), local]) {
+    expect(succeeds(target, { [audit]: 1 })).toBe(true);
+    for (const step of target.steps) expect(step.run).not.toMatch(/\bbun (?:run )?audit\b/);
   }
 });
 
-test("test failures still block both gates", () => {
-  for (const job of [ci.jobs.gate, local]) {
-    expect(succeeds(job, { "bun run test": 1 })).toBe(false);
+test("failing tests still block both gates", () => {
+  for (const target of [job(jobs.gate), local]) {
+    expect(succeeds(target, { "bun run test": 1 })).toBe(false);
   }
 });
 
 test("daily and manual audits on main report failures after a frozen install", () => {
   expect(reporting.on).toEqual({ schedule: [{ cron: "37 5 * * *" }], workflow_dispatch: null });
   expect(reporting.permissions).toEqual({ contents: "read" });
-  const job = reporting.jobs.audit;
-  expect(job.if).toBe("github.ref == 'refs/heads/main'");
-  const commands = job.steps.filter((s) => s.run);
+  const target = job(record(reporting.jobs).audit);
+  expect(target.condition).toBe("github.ref == 'refs/heads/main'");
+  const commands = target.steps.filter((s) => s.run);
   expect(commands.map((s) => s.run)).toEqual(["bun install --frozen-lockfile", audit]);
   expect(commands[1]?.name).toBe("audit");
-  expect(succeeds(job, { [audit]: 1 })).toBe(false);
+  expect(succeeds(target, { [audit]: 1 })).toBe(false);
 });
