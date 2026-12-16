@@ -26,7 +26,7 @@ function job(value: unknown) {
   const fields = record(value);
   if (!Array.isArray(fields.steps)) throw new Error("Expected job steps");
   const steps = fields.steps.map(record).map((step) => ({
-    run: typeof step.run === "string" ? step.run : "",
+    run: typeof step.run === "string" ? step.run.trim() : "",
     name: typeof step.name === "string" ? step.name : "",
     directory: step["working-directory"],
     tolerated: step["continue-on-error"] ?? false,
