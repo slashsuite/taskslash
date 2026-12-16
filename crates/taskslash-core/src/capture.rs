@@ -62,10 +62,6 @@ const TICK: libc::c_int = libc::SIGIO;
 static TICKS: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_os = "macos")]
 static FIRED: AtomicU64 = AtomicU64::new(0);
-/// The pipe reader wakes the forwarder with the settle signal. Only the forwarder can tell when a Ctrl-Z
-/// it just took has reached the command, so the reader must not decide to discard a bg itself.
-#[cfg(target_os = "macos")]
-static CONTINUE_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// The signal [`Forwarder::catch_up`] sends the thread that takes SIGCONT on macOS's pipe path
 /// ([`Forwarder::wait_for_continues`]). XNU hands a thread its pending signals lowest number first,
@@ -488,7 +484,7 @@ struct Forwarder {
     stop: Arc<Stop>,
     /// Counted up before and after each write to the caller: odd while one is under way.
     writes: AtomicU64,
-    /// Told when `Forwarding::settling` is over.
+    /// Told when `Forwarding::marker` is over.
     settled: Condvar,
     /// The thread that takes SIGCONT on macOS's pipe path, and the last catch up it answered.
     #[cfg(target_os = "macos")]
@@ -510,7 +506,21 @@ struct Forwarding {
     /// A SIGTSTP came, and the client has not stopped or been continued since.
     suspended: bool,
     /// [`Forwarder::settle`] waits for the signals that came before it.
-    settling: bool,
+    marker: Marker,
+    /// A SIGCONT the pipe reader queued while the forwarder may still be handling Ctrl-Z.
+    #[cfg(target_os = "macos")]
+    continuing: bool,
+}
+
+/// Only one internal signal can be outstanding. A wake still belongs to the reader
+/// even if catch_up has already consumed the continue.
+#[derive(Default, PartialEq, Eq)]
+enum Marker {
+    #[default]
+    Idle,
+    #[cfg(target_os = "macos")]
+    Wake,
+    Settle,
 }
 
 impl Forwarder {
@@ -585,7 +595,13 @@ impl Forwarder {
             }
             match u64::from_ne_bytes(message) {
                 0 => {
-                    CONTINUE_PENDING.store(true, Ordering::Release);
+                    let mut state = self.state();
+                    state.continuing = true;
+                    // A settle already in progress drains the continue in catch_up.
+                    if state.marker != Marker::Idle {
+                        continue;
+                    }
+                    state.marker = Marker::Wake;
                     // SAFETY: signals this process, where only the forwarder takes it.
                     unsafe { libc::kill(libc::getpid(), settle_signal()) };
                 }
@@ -621,7 +637,7 @@ impl Forwarder {
                 .unwrap_or_else(PoisonError::into_inner);
         }
         drop(caught);
-        self.resume();
+        Self::resume_pending(&mut self.state());
     }
 
     fn wait_for_signals(&self, wanted: libc::sigset_t) {
@@ -634,20 +650,14 @@ impl Forwarder {
                 libc::SIGWINCH => self.resize(),
                 // The client's own, meant for the rest of its group.
                 libc::SIGTSTP if own => {}
-                libc::SIGCONT => self.resume(),
+                libc::SIGCONT => Self::resume(&mut self.state()),
                 signal if signal == settle_signal() => {
+                    let mut state = self.state();
                     #[cfg(target_os = "macos")]
-                    if CONTINUE_PENDING.load(Ordering::Acquire) {
-                        self.resume();
-                        // A concurrent settle may have shared this wake. Give it its own
-                        // marker after the signals it needs to drain.
-                        if self.state().settling {
-                            // SAFETY: only the forwarder takes this signal.
-                            unsafe { libc::kill(libc::getpid(), settle_signal()) };
-                        }
-                        continue;
+                    if state.marker == Marker::Wake {
+                        Self::resume_pending(&mut state);
                     }
-                    self.state().settling = false;
+                    state.marker = Marker::Idle;
                     self.settled.notify_all();
                 }
                 1.. => self.forward(signal),
@@ -682,10 +692,18 @@ impl Forwarder {
     /// out pending signals lowest number first, so the client's own [`settle_signal`] comes after them.
     fn settle(&self) {
         let mut state = self.state();
-        state.settling = true;
+        // Do not let a wake already taken by sigwait acknowledge this new marker.
+        #[cfg(target_os = "macos")]
+        while state.marker == Marker::Wake {
+            state = self
+                .settled
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        state.marker = Marker::Settle;
         // SAFETY: signals this process, where only the forwarder's thread takes it.
         unsafe { libc::kill(libc::getpid(), settle_signal()) };
-        while state.settling {
+        while state.marker == Marker::Settle {
             state = self
                 .settled
                 .wait(state)
@@ -726,14 +744,14 @@ impl Forwarder {
     /// A SIGCONT came. The shell can continue its job after a Ctrl-Z before the client has stopped,
     /// or when it never will: a command whose leader did not stop (a shell in a vfork, whose child
     /// did) reports nothing to [`wait`]. Then the command is continued here.
-    fn resume(&self) {
-        let mut state = self.state();
-        // A catch up and a wake can observe the same continue. Consume it under the lock so
-        // neither can return ahead of the other sending it, or undo the next Ctrl-Z.
-        #[cfg(target_os = "macos")]
-        if !CONTINUE_PENDING.swap(false, Ordering::AcqRel) && self.continuer.get().is_some() {
-            return;
+    #[cfg(target_os = "macos")]
+    fn resume_pending(state: &mut Forwarding) {
+        if std::mem::take(&mut state.continuing) {
+            Self::resume(state);
         }
+    }
+
+    fn resume(state: &mut Forwarding) {
         if !std::mem::take(&mut state.suspended) || state.ended {
             return;
         }
