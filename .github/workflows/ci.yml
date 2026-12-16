@@ -11,8 +11,7 @@ name: CI
 # it). A new repo has neither secret: moon then warns about a 401 and runs on its local cache. A fork sends no token; moon warns
 # about the 401 and runs on its local cache.
 
-# The daily schedule and a manual dispatch run the same jobs on main, so a new npm or RustSec
-# advisory fails main's gate the day it is published, not on the next pull request.
+# Daily CI keeps RustSec and build checks active. audit.yml reports npm advisories separately.
 on:
   pull_request:
   push:
@@ -52,8 +51,6 @@ jobs:
       # rust-toolchain.toml pins at once and collide. Install it once first.
       - run: rustup toolchain install
       - run: bun install --frozen-lockfile
-      # The npm advisories for every installed package.
-      - run: bun run audit
       - run: bun run typecheck
         env: &moon-remote-token
           MOON_REMOTE_TOKEN: ${{ github.event_name == 'push' && secrets.MOON_CACHE_WRITE_TOKEN || secrets.MOON_CACHE_READ_TOKEN }}
