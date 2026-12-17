@@ -4,6 +4,8 @@
 
 use serde_json::Value;
 use std::fs;
+use std::io::{self, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -36,6 +38,17 @@ fn taskslash(args: &[&str]) -> Command {
 
 #[test]
 fn status_finds_the_daemon_with_no_env_and_shows_the_machine() {
+    // Ask Darwin independently of the test harness's socket and runtime overrides.
+    let temp = Command::new("getconf")
+        .arg("DARWIN_USER_TEMP_DIR")
+        .output()
+        .unwrap();
+    assert!(temp.status.success(), "{temp:?}");
+    let socket = Path::new(std::str::from_utf8(&temp.stdout).unwrap().trim_end())
+        .join("taskslash/daemon.sock");
+    let identity = || fs::symlink_metadata(&socket).map(|m| (m.dev(), m.ino(), m.mode()));
+    let initial = identity();
+    let start = Instant::now();
     let db = std::env::temp_dir().join(format!("tkmac-{}.db", std::process::id()));
     let mut daemon = Daemon(
         taskslash(&["daemon"])
@@ -46,8 +59,20 @@ fn status_finds_the_daemon_with_no_env_and_shows_the_machine() {
             .expect("the daemon starts"),
     );
     let deadline = Instant::now() + Duration::from_secs(10);
+    // Write directly so successful probes appear alongside inherited daemon stderr in CI.
+    let pid = daemon.0.id();
+    writeln!(
+        io::stderr(),
+        "daemon pid={pid} socket={socket:?} initial(dev,ino,mode)={initial:?}"
+    )
+    .unwrap();
     let status: Value = loop {
+        let before = identity();
         let out = taskslash(&["status", "--json"]).output().unwrap();
+        let after = identity();
+        let exit = daemon.0.try_wait().unwrap();
+        writeln!(io::stderr(), "pid={pid} elapsed={:?} socket={before:?} -> {after:?} daemon={exit:?} status={} stderr={}",
+            start.elapsed(), out.status, String::from_utf8_lossy(&out.stderr)).unwrap();
         if out.status.success() {
             break serde_json::from_slice(&out.stdout).unwrap();
         }
