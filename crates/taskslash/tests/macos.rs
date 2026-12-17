@@ -46,7 +46,8 @@ fn status_finds_the_daemon_with_no_env_and_shows_the_machine() {
     assert!(temp.status.success(), "{temp:?}");
     let socket = Path::new(std::str::from_utf8(&temp.stdout).unwrap().trim_end())
         .join("taskslash/daemon.sock");
-    let identity = || fs::symlink_metadata(&socket).map(|m| (m.dev(), m.ino(), m.mode()));
+    let metadata = |path: &Path| fs::symlink_metadata(path).map(|m| (m.dev(), m.ino(), m.mode()));
+    let identity = || (metadata(socket.parent().unwrap()), metadata(&socket));
     let initial = identity();
     let start = Instant::now();
     let db = std::env::temp_dir().join(format!("tkmac-{}.db", std::process::id()));
@@ -63,7 +64,7 @@ fn status_finds_the_daemon_with_no_env_and_shows_the_machine() {
     let pid = daemon.0.id();
     writeln!(
         io::stderr(),
-        "daemon pid={pid} socket={socket:?} initial(dev,ino,mode)={initial:?}"
+        "daemon pid={pid} socket={socket:?} initial(parent,socket)[dev,ino,mode]={initial:?}"
     )
     .unwrap();
     let status: Value = loop {
@@ -71,7 +72,7 @@ fn status_finds_the_daemon_with_no_env_and_shows_the_machine() {
         let out = taskslash(&["status", "--json"]).output().unwrap();
         let after = identity();
         let exit = daemon.0.try_wait().unwrap();
-        writeln!(io::stderr(), "pid={pid} elapsed={:?} socket={before:?} -> {after:?} daemon={exit:?} status={} stderr={}",
+        writeln!(io::stderr(), "pid={pid} elapsed={:?} (parent,socket)={before:?} -> {after:?} daemon={exit:?} status={} stderr={}",
             start.elapsed(), out.status, String::from_utf8_lossy(&out.stderr)).unwrap();
         if out.status.success() {
             break serde_json::from_slice(&out.stdout).unwrap();
