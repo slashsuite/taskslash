@@ -1241,6 +1241,13 @@ pub(crate) fn run(
         lends: !pty && stdin_tty,
         group: None,
     };
+    // On macOS the terminal call that triggers a stop can already have failed
+    // with EINTR. Let the group leader request the loan before that call.
+    if cfg!(target_os = "macos") && caller.lends {
+        command.env("TASKSLASH_TTY_REQUEST", "SIGTTOU");
+    } else {
+        command.env_remove("TASKSLASH_TTY_REQUEST");
+    }
     let mut sources = Vec::new();
     // Where each source's bytes go: an fd of the caller's, or the pseudo-terminal.
     let mut sinks = Vec::new();
