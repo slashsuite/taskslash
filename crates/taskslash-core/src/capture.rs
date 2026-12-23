@@ -1395,17 +1395,12 @@ fn forward_input(to_master: OwnedFd) {
 /// Continue the client's group after taking the terminal back from the command.
 fn resume_pipeline() {
     #[cfg(target_os = "macos")]
-    let shell = waiting_shell();
+    let waiting = waiting_shell();
     // SAFETY: signals our own group, including any pager stopped for terminal input.
     if unsafe { libc::kill(0, libc::SIGCONT) } == 0 {
         #[cfg(target_os = "macos")]
-        if let Some(parent) = shell {
-            // SAFETY: wake the same parent to recheck the terminal and pending child statuses.
-            unsafe {
-                if libc::getppid() == parent {
-                    libc::kill(parent, libc::SIGWINCH);
-                }
-            }
+        if let Some((parent, peers)) = waiting {
+            wake_shell(parent, &peers);
         }
     }
 }
@@ -1415,7 +1410,7 @@ fn resume_pipeline() {
 /// stopped even though the pager is running. Only wake a job-control parent with
 /// a stopped child in this pipeline. Bash blocks SIGCHLD while waiting.
 #[cfg(target_os = "macos")]
-fn waiting_shell() -> Option<libc::pid_t> {
+fn waiting_shell() -> Option<(libc::pid_t, Vec<libc::pid_t>)> {
     // SAFETY: these calls only read process IDs.
     let (parent, session, group) = unsafe { (libc::getppid(), libc::getsid(0), libc::getpgrp()) };
     if parent <= 1 || session <= 0 {
@@ -1426,13 +1421,69 @@ fn waiting_shell() -> Option<libc::pid_t> {
     if shell.session != session || shell.group == group || shell.dead {
         return None;
     }
-    crate::proc::group_members(group)
+    let peers: Vec<_> = crate::proc::group_members(group)
         .into_iter()
-        .filter_map(crate::proc::info)
-        .any(|peer| {
-            peer.ppid == parent && peer.pgid == group && peer.state == crate::proc::State::Stopped
+        .filter(|&pid| {
+            crate::proc::info(pid).is_some_and(|peer| {
+                peer.ppid == parent
+                    && peer.pgid == group
+                    && peer.state == crate::proc::State::Stopped
+            })
         })
-        .then_some(parent)
+        .collect();
+    (!peers.is_empty()).then_some((parent, peers))
+}
+
+/// Give the shell a chance to collect the continuation before our exit can
+/// overtake it. A parent may ignore SIGWINCH or never request WCONTINUED.
+#[cfg(target_os = "macos")]
+fn wake_shell(parent: libc::pid_t, peers: &[libc::pid_t]) {
+    // SAFETY: only notify the same parent that owns the stopped pipeline.
+    if unsafe { libc::getppid() != parent || libc::kill(parent, libc::SIGWINCH) != 0 } {
+        return;
+    }
+    let start = std::time::Instant::now();
+    while peers.iter().copied().any(continuation_pending) && start.elapsed() < DRAIN {
+        thread::park_timeout(Duration::from_micros(250));
+    }
+}
+
+/// XNU clears P_CONTINUED when waitpid reports the continuation. libproc's
+/// BSD info omits this flag, so read the sysctl record from <sys/proc.h>.
+#[cfg(target_os = "macos")]
+fn continuation_pending(pid: libc::pid_t) -> bool {
+    const P_CONTINUED: libc::c_int = 0x80;
+    // kinfo_proc starts with extern_proc. Only its prefix through p_pid is
+    // needed. Leave room for the rest and fail open on a layout mismatch.
+    #[repr(C)]
+    struct Record {
+        start: libc::timeval,
+        vmspace: usize,
+        sigacts: usize,
+        flags: libc::c_int,
+        status: libc::c_char,
+        pid: libc::pid_t,
+        rest: [u8; 1024],
+    }
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+    // SAFETY: Record contains only integers, and sysctl receives its full size
+    // and the four elements of mib. A vanished process returns zero bytes.
+    unsafe {
+        let mut record = std::mem::zeroed::<Record>();
+        let mut size = size_of::<Record>();
+        let result = libc::sysctl(
+            mib.as_mut_ptr(),
+            4,
+            (&raw mut record).cast(),
+            &raw mut size,
+            std::ptr::null_mut(),
+            0,
+        );
+        result == 0
+            && size >= std::mem::offset_of!(Record, rest)
+            && record.pid == pid
+            && record.flags & P_CONTINUED != 0
+    }
 }
 
 /// A process, as `/proc/<pid>/stat` tells it on Linux and libproc with `getsid` on macOS.
