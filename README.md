@@ -115,7 +115,7 @@ the whole output is still there afterwards: `taskslash logs --last 'bun run'`.
   as usual. TaskSlash never retries the call.
 
   When TaskSlash resumes a stopped pager in the same pipeline on macOS, it also wakes
-  the parent shell if that shell leads the terminal session. This lets the shell see
+  the parent shell if it shares the session but has a separate process group. This lets it see
   that the pager resumed before reporting the pipeline stopped. A shell trap for
   `SIGWINCH` can run even if the window size has not changed.
 - **Signals.** The command runs in a process group of its own. SIGINT, SIGTERM and SIGHUP sent to

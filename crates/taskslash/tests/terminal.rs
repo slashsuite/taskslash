@@ -469,7 +469,10 @@ fn a_key_for_a_pager_that_lost_the_terminal_does_not_stop_the_run() {
 fn a_pager_started_before_the_client_is_resumed_before_the_shell_reports_exit() {
     // Let the right side start first. XNU can then report the client's exit
     // before the pager's continuation when the shell wakes from waitpid.
-    let shell = Shell::start();
+    let mut shell = Shell::start();
+    // The job-control shell need not be the session leader.
+    shell.enter("bash --norc --noprofile -i");
+    shell.see(PROMPT);
     assert!(
         Command::new("mkfifo")
             .arg(shell.dir.join("barrier"))

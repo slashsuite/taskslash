@@ -1412,13 +1412,18 @@ fn resume_pipeline() {
 
 /// XNU records a continued child for waitpid but does not wake a parent waiting
 /// for it. If the shell sees our exit first, it can report the whole pipeline
-/// stopped even though the pager is running. Only wake the session leader for
-/// a stopped sibling in this pipeline. Bash blocks SIGCHLD while waiting.
+/// stopped even though the pager is running. Only wake a job-control parent with
+/// a stopped child in this pipeline. Bash blocks SIGCHLD while waiting.
 #[cfg(target_os = "macos")]
 fn waiting_shell() -> Option<libc::pid_t> {
     // SAFETY: these calls only read process IDs.
     let (parent, session, group) = unsafe { (libc::getppid(), libc::getsid(0), libc::getpgrp()) };
-    if parent <= 1 || parent != session || parent == group {
+    if parent <= 1 || session <= 0 {
+        return None;
+    }
+    // A nested interactive shell leads its own group within the outer session.
+    let shell = Process::read(parent)?;
+    if shell.session != session || shell.group == group || shell.dead {
         return None;
     }
     crate::proc::group_members(group)
