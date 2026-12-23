@@ -1354,8 +1354,7 @@ pub(crate) fn run(
         stop.ended();
         forwarder.state().ended = true;
         if caller.reclaim() {
-            // SAFETY: continues the client's group: a pager may have stopped for want of the terminal.
-            unsafe { libc::kill(0, libc::SIGCONT) };
+            resume_pipeline();
         }
         done.store(true, Ordering::Release);
         // Only for a filter that is late: until then the keys do nothing.
@@ -1391,6 +1390,44 @@ fn forward_input(to_master: OwnedFd) {
             }
         }
     });
+}
+
+/// Continue the client's group after taking the terminal back from the command.
+fn resume_pipeline() {
+    #[cfg(target_os = "macos")]
+    let shell = waiting_shell();
+    // SAFETY: signals our own group, including any pager stopped for terminal input.
+    if unsafe { libc::kill(0, libc::SIGCONT) } == 0 {
+        #[cfg(target_os = "macos")]
+        if let Some(parent) = shell {
+            // SAFETY: wake the same parent to recheck the terminal and pending child statuses.
+            unsafe {
+                if libc::getppid() == parent {
+                    libc::kill(parent, libc::SIGWINCH);
+                }
+            }
+        }
+    }
+}
+
+/// XNU records a continued child for waitpid but does not wake a parent waiting
+/// for it. If the shell sees our exit first, it can report the whole pipeline
+/// stopped even though the pager is running. Only wake the session leader for
+/// a stopped sibling in this pipeline. Bash blocks SIGCHLD while waiting.
+#[cfg(target_os = "macos")]
+fn waiting_shell() -> Option<libc::pid_t> {
+    // SAFETY: these calls only read process IDs.
+    let (parent, session, group) = unsafe { (libc::getppid(), libc::getsid(0), libc::getpgrp()) };
+    if parent <= 1 || parent != session || parent == group {
+        return None;
+    }
+    crate::proc::group_members(group)
+        .into_iter()
+        .filter_map(crate::proc::info)
+        .any(|peer| {
+            peer.ppid == parent && peer.pgid == group && peer.state == crate::proc::State::Stopped
+        })
+        .then_some(parent)
 }
 
 /// A process, as `/proc/<pid>/stat` tells it on Linux and libproc with `getsid` on macOS.

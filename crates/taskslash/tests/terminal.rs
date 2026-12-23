@@ -461,7 +461,30 @@ fn a_command_on_a_pseudo_terminal_does_not_inherit_a_terminal_request() {
 
 #[test]
 fn a_key_for_a_pager_that_lost_the_terminal_does_not_stop_the_run() {
-    let mut shell = Shell::start();
+    pager_handoff(Shell::start(), r#""$BIN""#, "less");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_pager_started_before_the_client_is_resumed_before_the_shell_reports_exit() {
+    // Let the right side start first. XNU can then report the client's exit
+    // before the pager's continuation when the shell wakes from waitpid.
+    let shell = Shell::start();
+    assert!(
+        Command::new("mkfifo")
+            .arg(shell.dir.join("barrier"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    pager_handoff(
+        shell,
+        r#"sh -c 'read ready <barrier; exec "$@"' sh "$BIN""#,
+        "sh -c 'echo ready >barrier; exec less'",
+    );
+}
+
+fn pager_handoff(mut shell: Shell, client: &str, pager: &str) {
     // Not `ts`: the shell that runs a function is in less's group, and would stop with it.
     let request = if cfg!(target_os = "macos") {
         r#"if [ "$TASKSLASH_TTY_REQUEST" = SIGTTOU ]; then kill -s TTOU "$$" && echo sent >requested; fi;"#
@@ -469,7 +492,7 @@ fn a_key_for_a_pager_that_lost_the_terminal_does_not_stop_the_run() {
         ""
     };
     shell.enter(&format!(
-        r#""$BIN" run -- sh -c 'seq 1 100; until [ -e go ]; do sleep 0.05; done; {request} stty -echo </dev/tty; echo $? >asked; until [ -e end ]; do sleep 0.05; done' | less"#
+        "{client} run -- sh -c 'seq 1 100; until [ -e go ]; do sleep 0.05; done; {request} stty -echo </dev/tty; echo $? >asked; until [ -e end ]; do sleep 0.05; done' | {pager}"
     ));
     shell.see("\n20");
     fs::write(shell.dir.join("go"), "").unwrap();

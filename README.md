@@ -113,6 +113,11 @@ the whole output is still there afterwards: `taskslash logs --last 'bun run'`.
   TaskSlash gives the command group the terminal and continues it. The same background
   rules above apply, including waiting for `fg` or hanging up. Handle terminal errors
   as usual. TaskSlash never retries the call.
+
+  When TaskSlash resumes a stopped pager in the same pipeline on macOS, it also wakes
+  the parent shell if that shell leads the terminal session. This lets the shell see
+  that the pager resumed before reporting the pipeline stopped. A shell trap for
+  `SIGWINCH` can run even if the window size has not changed.
 - **Signals.** The command runs in a process group of its own. SIGINT, SIGTERM and SIGHUP sent to
   `taskslash run` (Ctrl-C included) are passed on to that group, so the command ends the way it
   would have without TaskSlash, and the exit code is still its own. With stdout piped, Ctrl-Z and
