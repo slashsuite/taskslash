@@ -8,7 +8,7 @@
       "apps/*"
     ],
     "catalog": {
-      "@types/bun": "1.4.5",
+      "@types/bun": "1.5.0",
       "vitest": "5.1.2"
     }
   },
@@ -26,9 +26,9 @@
   "devDependencies": {
     "@moonrepo/cli": "2.6.10",
     "@types/bun": "catalog:",
-    "knip": "6.56.2",
-    "oxfmt": "0.83.0",
-    "oxlint": "1.98.0",
+    "knip": "6.58.0",
+    "oxfmt": "0.84.0",
+    "oxlint": "1.99.0",
     "oxlint-tsgolint": "7.1.2000",
     "typescript": "7.1.2",
     "vitest": "catalog:"
