@@ -191,7 +191,26 @@ fn two_never_seen_jobs_never_overlap_but_a_seen_one_runs_beside_one() {
 #[test]
 fn a_run_killed_while_waiting_leaves_the_queue_and_never_starts() {
     let daemon = Daemon::start("drop");
-    let a = daemon.spawn("new-a", 2);
+    // Keep A running through cancellation. Daemon::drop removes the hold on panic.
+    let hold = daemon.dir.join("hold");
+    fs::write(&hold, "").unwrap();
+    let script = r#"
+        n=0
+        while [ -f "$1" ]; do
+            n=$((n + 1))
+            [ "$n" -le 300 ] || exit 1
+            sleep 0.05
+        done
+    "#;
+    let a = Daemon::command(
+        &daemon.dir,
+        &["run", "--name", "new-a", "--", "sh", "-c", script, "sh"],
+    )
+    .arg(&hold)
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
     // b submits only once a runs, so b is the one that queues.
     daemon.wait_for(3, |s| s["jobs"].as_array().is_some_and(|j| j.len() == 1));
     let mut b = daemon.spawn("new-b", 0);
@@ -200,6 +219,7 @@ fn a_run_killed_while_waiting_leaves_the_queue_and_never_starts() {
     b.wait().unwrap();
     let status = daemon.wait_for(3, |s| s["waiting"] == serde_json::json!([]));
     assert_eq!(status["jobs"][0]["key"], "new-a", "{status}");
+    fs::remove_file(hold).unwrap();
     finish(a);
     assert!(
         daemon.log().contains("job 2 left the queue"),

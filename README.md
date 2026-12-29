@@ -93,6 +93,31 @@ the whole output is still there afterwards: `taskslash logs --last 'bun run'`.
   run hangs the command up (SIGHUP, exit code 129) and says so on stderr, and kills it (SIGKILL,
   137) if it asks again. If another run from the same script has the terminal, it waits for that one
   instead.
+- **Requesting the terminal on macOS.** A background terminal call can fail with `EINTR`
+  before TaskSlash can give the command the terminal. Unmodified commands can still see that
+  error. With terminal stdin and non-terminal stdout, TaskSlash sets
+  `TASKSLASH_TTY_REQUEST=SIGTTOU`. Only the process group leader launched directly by
+  `taskslash run` should use this hint. Descendants can inherit it, so never rely on it
+  outside that context or send the signal from a subshell or child.
+  With SIGTTOU unblocked and its default action intact, stop yourself once after ordinary
+  output, immediately before the first terminal operation. For example, in the direct
+  noninteractive `sh` script, use the shell builtin:
+
+  ```sh
+  if [ "$TASKSLASH_TTY_REQUEST" = SIGTTOU ]; then
+      kill -s TTOU "$$" || exit 1
+  fi
+  stty -a
+  ```
+
+  TaskSlash gives the command group the terminal and continues it. The same background
+  rules above apply, including waiting for `fg` or hanging up. Handle terminal errors
+  as usual. TaskSlash never retries the call.
+
+  When TaskSlash resumes a stopped pager in the same pipeline on macOS, it also wakes
+  the parent shell if it shares the session but has a separate process group. This lets it see
+  that the pager resumed before reporting the pipeline stopped. A shell trap for
+  `SIGWINCH` can run even if the window size has not changed.
 - **Signals.** The command runs in a process group of its own. SIGINT, SIGTERM and SIGHUP sent to
   `taskslash run` (Ctrl-C included) are passed on to that group, so the command ends the way it
   would have without TaskSlash, and the exit code is still its own. With stdout piped, Ctrl-Z and
