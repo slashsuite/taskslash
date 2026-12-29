@@ -18,6 +18,7 @@
 import { copyFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { normalizeExitCode } from "./exit-code.ts";
 import { LABEL, plist } from "./launchd.ts";
 
 const UNIT = "taskslash";
@@ -46,7 +47,7 @@ function capture(argv: string[], timeout?: number): Captured {
     ...(timeout === undefined ? {} : { timeout }),
   });
   const output = `${result.stdout.toString()}${result.stderr.toString()}`;
-  return { exitCode: result.exitCode, output };
+  return { exitCode: normalizeExitCode(result.exitCode), output };
 }
 
 /** Stops the script with exit 1, naming the step and printing the output that explains it. */
@@ -73,12 +74,13 @@ function step(name: string, argv: string[]): string {
 function liveStep(name: string, argv: string[]): void {
   let exitCode: number;
   try {
-    exitCode = Bun.spawnSync(argv, {
+    const result = Bun.spawnSync(argv, {
       cwd: REPO_ROOT,
       stdin: "ignore",
       stdout: "inherit",
       stderr: "inherit",
-    }).exitCode;
+    });
+    exitCode = normalizeExitCode(result.exitCode);
   } catch (error) {
     fail(name, error instanceof Error ? error.message : String(error));
   }
