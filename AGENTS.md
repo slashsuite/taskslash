@@ -6,7 +6,7 @@ Run [gate.json](gate.json) in order from the worktree root with its specified en
 
 - Install the pinned Rust toolchain with `rustup toolchain install`. The gate runs locked Clippy, tests and builds, plus `cargo fmt --check`. Run the separate Rust dependency check with `cargo deny --locked check` against [deny.toml](deny.toml).
 - Keep a systemd user session and `TASKSLASH_REQUIRE_SCOPE=1` for Linux CI tests. Tests assert the launch path, using plain children when a local user session is unavailable.
-- Check npm advisories locally with `bun run audit`. The separate [audit workflow](.github/workflows/audit.yml) runs daily and on manual dispatch on main without blocking PRs.
+- Check npm advisories locally with `bun run audit`. The separate [audit workflow](.github/workflows/audit.yml) reports advisory findings without blocking PRs.
 
 ## Working rules
 
@@ -15,7 +15,7 @@ Run [gate.json](gate.json) in order from the worktree root with its specified en
 - Fix Knip findings without adding ignores. Reserve `ignoreDependencies` for command-only tools that are never imported.
 - Inherit workspace Rust lints. Use scoped `#[expect(..., reason = "...")]` for exceptions.
 - Exclude generated files from formatting. Use [scripts/test-tmp-scope.ts](scripts/test-tmp-scope.ts) as Vitest and Playwright global setup and put scratch files under `$TMPDIR`.
-- Do not use em or en dashes. Link each TODO to an issue with `TODO(#123)`.
+- Do not use em or en dashes. Link each TODO to an issue with `TODO(#<issue>)`.
 
 ## Landing
 
